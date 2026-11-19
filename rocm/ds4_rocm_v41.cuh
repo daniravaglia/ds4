@@ -2164,7 +2164,7 @@ __global__ __launch_bounds__(32) static void v41_q8_f32_tiny_rows_kernel(
 }
 
 template <uint32_t GROUPS>
-static int v41_q8_f32_tiny_rows_launch(float *out, const unsigned char *weights,
+static int v41_q8_f32_tiny_rows_launch_native(float *out, const unsigned char *weights,
         const float *input, uint32_t width, uint32_t rows_per_group,
         uint32_t rows, uint64_t row_bytes) {
     const uint32_t outputs = rows_per_group * GROUPS;
@@ -2202,6 +2202,250 @@ static int v41_q8_f32_tiny_rows_launch(float *out, const unsigned char *weights,
         default: return 0;
     }
     return cuda_ok(cudaGetLastError(), "V4.1 tiny-row Q8 projection");
+}
+
+/* ===== Packed dense Q8, 29-byte blocks ("P29"), experiment behind DS4_ROCM_V41_DENSE_P29=1 =====
+ * Lossless re-encoding of Q8_0 blocks of the dense V4.1 tensors: byte 0 = index into the tensor's table of
+ * FP16 scale words, then eight 28-bit fields (one per lane of the blocks4 layout), each four 7-bit indices
+ * into the palette of int8 values that occur with that scale's mantissa. The kernels below keep the lane
+ * ownership, the per-lane accumulation chain and the wave reduction of their native counterparts, and spell
+ * out the multiply-add order the native kernels compile to, so results are bit-identical.
+ * DS4_ROCM_V41_DENSE_P29_CHECK=1 runs the native kernel after every packed launch and compares the outputs.
+ * Both copies stay resident in this stage. */
+#include <thread>
+#include <unordered_map>
+struct v41_p29_entry { unsigned char *w; int8_t *pal; float *sc; };
+static std::unordered_map<const unsigned char *, v41_p29_entry> g_v41_p29;
+static uint64_t g_v41_p29_bytes, g_v41_p29_native_bytes, g_v41_p29_checks, g_v41_p29_bad, g_v41_p29_refused;
+static void v41_p29_report(void) {
+    fprintf(stderr, "ds4: V4.1 packed dense Q8: %zu tensors, %.2f GiB packed for %.2f GiB native, %llu refused, checks %llu, mismatching %llu\n",
+            g_v41_p29.size(), (double)g_v41_p29_bytes / 1073741824.0, (double)g_v41_p29_native_bytes / 1073741824.0,
+            (unsigned long long)g_v41_p29_refused, (unsigned long long)g_v41_p29_checks, (unsigned long long)g_v41_p29_bad);
+}
+static int v41_p29_mode(void) {
+    static int m = -1;
+    if (m < 0) {
+        const char *v = getenv("DS4_ROCM_V41_DENSE_P29"), *c = getenv("DS4_ROCM_V41_DENSE_P29_CHECK");
+        m = (v && v[0] == '1') ? ((c && c[0] == '1') ? 2 : 1) : 0;
+        if (m) { fprintf(stderr, "ds4: V4.1 packed dense Q8 (29-byte blocks) %s\n", m == 2 ? "with per-call check" : "active"); atexit(v41_p29_report); }
+    }
+    return m;
+}
+/* Returns the packed copy for the native device range, building it on first use; NULL keeps the tensor native. */
+static const v41_p29_entry *v41_p29_get(const unsigned char *native, uint64_t blocks) {
+    auto it = g_v41_p29.find(native);
+    if (it != g_v41_p29.end()) return it->second.w ? &it->second : NULL;
+    v41_p29_entry e = {NULL, NULL, NULL};
+    std::vector<unsigned char> host(blocks * 34u);
+    if (cudaDeviceSynchronize() != cudaSuccess || cudaMemcpy(host.data(), native, host.size(), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        (void)cudaGetLastError(); g_v41_p29[native] = e; g_v41_p29_refused++; return NULL;
+    }
+    /* Scale table and one palette per scale mantissa. */
+    std::vector<int> sid(65536, -1); std::vector<uint16_t> scales; std::vector<unsigned char> used(1024u * 256u, 0);
+    for (uint64_t i = 0; i < blocks; i++) {
+        const unsigned char *b = &host[i * 34u]; const uint16_t s = (uint16_t)(b[0] | (b[1] << 8));
+        if (sid[s] < 0) { sid[s] = (int)scales.size(); scales.push_back(s); }
+        unsigned char *u = &used[(size_t)(s & 1023u) * 256u];
+        for (int q = 0; q < 32; q++) u[b[2 + q]] = 1;
+    }
+    std::vector<unsigned char> enc(1024u * 256u, 0); std::vector<int8_t> pal(256u * 81u, 0); std::vector<float> sc(256u, 0.0f);
+    bool fits = scales.size() <= 256u;
+    for (size_t i = 0; fits && i < scales.size(); i++) {
+        const uint32_t m = scales[i] & 1023u; uint32_t n = 0;
+        for (uint32_t v = 0; v < 256u; v++) if (used[(size_t)m * 256u + v]) { if (n >= 81u) { fits = false; break; } enc[(size_t)m * 256u + v] = (unsigned char)n; pal[i * 81u + n] = (int8_t)v; n++; }
+        _Float16 h; memcpy(&h, &scales[i], 2); sc[i] = (float)h;
+    }
+    if (!fits) { g_v41_p29[native] = e; g_v41_p29_refused++; return NULL; }
+    std::vector<unsigned char> packed(blocks * 29u, 0);
+    const unsigned threads = 8u; std::vector<std::thread> pool;
+    for (unsigned t = 0; t < threads; t++) pool.emplace_back([&, t] {
+        for (uint64_t i = blocks * t / threads, end = blocks * (t + 1u) / threads; i < end; i++) {
+            const unsigned char *b = &host[i * 34u]; unsigned char *o = &packed[i * 29u];
+            const uint16_t s = (uint16_t)(b[0] | (b[1] << 8)); const unsigned char *en = &enc[(size_t)(s & 1023u) * 256u];
+            o[0] = (unsigned char)sid[s];
+            for (uint32_t l = 0; l < 8u; l++) {
+                const uint32_t v = en[b[2 + l * 4]] | ((uint32_t)en[b[3 + l * 4]] << 7) | ((uint32_t)en[b[4 + l * 4]] << 14) | ((uint32_t)en[b[5 + l * 4]] << 21);
+                const uint32_t bit = 28u * l; unsigned char *p = o + 1u + (bit >> 3); uint32_t w; memcpy(&w, p, 4); w |= v << (bit & 7u); memcpy(p, &w, 4);
+            }
+        }
+    });
+    for (auto &th : pool) th.join();
+    void *dw = NULL, *dp = NULL, *ds = NULL;
+    if (cudaMalloc(&dw, packed.size() + 8u) != cudaSuccess || cudaMalloc(&dp, pal.size()) != cudaSuccess || cudaMalloc(&ds, 1024u) != cudaSuccess ||
+        cudaMemcpy(dw, packed.data(), packed.size(), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(dp, pal.data(), pal.size(), cudaMemcpyHostToDevice) != cudaSuccess || cudaMemcpy(ds, sc.data(), 1024u, cudaMemcpyHostToDevice) != cudaSuccess) {
+        (void)cudaGetLastError(); if (dw) cudaFree(dw); if (dp) cudaFree(dp); if (ds) cudaFree(ds);
+        g_v41_p29[native] = e; g_v41_p29_refused++; return NULL;
+    }
+    e.w = (unsigned char *)dw; e.pal = (int8_t *)dp; e.sc = (float *)ds;
+    g_v41_p29_bytes += packed.size(); g_v41_p29_native_bytes += host.size();
+    return &(g_v41_p29[native] = e);
+}
+static float *v41_p29_scratch(uint64_t floats) {
+    static float *buf; static uint64_t cap;
+    if (floats > cap) { if (buf) cudaFree(buf); void *p = NULL; if (cudaMalloc(&p, floats * 4u) != cudaSuccess) { buf = NULL; cap = 0; return NULL; } buf = (float *)p; cap = floats; }
+    return buf;
+}
+static void v41_p29_compare(const char *what, const float *got, const float *ref, uint64_t n) {
+    std::vector<float> a(n), b(n);
+    if (cudaDeviceSynchronize() != cudaSuccess || cudaMemcpy(a.data(), got, n * 4u, cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaMemcpy(b.data(), ref, n * 4u, cudaMemcpyDeviceToHost) != cudaSuccess) { (void)cudaGetLastError(); g_v41_p29_bad++; return; }
+    g_v41_p29_checks++;
+    if (memcmp(a.data(), b.data(), n * 4u) != 0) {
+        uint64_t bad = 0, first = n; for (uint64_t i = 0; i < n; i++) if (memcmp(&a[i], &b[i], 4)) { bad++; if (first == n) first = i; }
+        if (g_v41_p29_bad++ < 20u) fprintf(stderr, "ds4: V4.1 packed dense Q8 MISMATCH in %s: %llu of %llu values, first at %llu (%.9g vs native %.9g)\n",
+            what, (unsigned long long)bad, (unsigned long long)n, (unsigned long long)first, (double)a[first], (double)b[first]);
+    }
+}
+struct v41_p29_dec { float q[4]; float sc; };
+__device__ static inline v41_p29_dec v41_p29_decode(const unsigned char *p, uint32_t l8, const int8_t *pal, const float *sc) {
+    const uint32_t bit = 28u * l8, sid = p[0]; const unsigned char *f = p + 1u + (bit >> 3u);
+    const uint32_t v = (((uint32_t)f[0] | ((uint32_t)f[1] << 8) | ((uint32_t)f[2] << 16) | ((uint32_t)f[3] << 24)) >> (bit & 7u)) & 0xfffffffu;
+    const int8_t *t = pal + sid * 81u; v41_p29_dec d;
+    d.q[0] = (float)t[v & 127u]; d.q[1] = (float)t[(v >> 7u) & 127u]; d.q[2] = (float)t[(v >> 14u) & 127u]; d.q[3] = (float)t[v >> 21u];
+    d.sc = sc[sid]; return d;
+}
+/* Chain a*, then b, c, e: the order is spelled out so it does not depend on the compiler. */
+#define V41_P29_DOT(d, x, a, b, c, e) __builtin_fmaf((d).q[e], (x)[e], __builtin_fmaf((d).q[c], (x)[c], __builtin_fmaf((d).q[b], (x)[b], (d).q[a] * (x)[a])))
+template <bool ROUND = false>
+__global__ static void v41_p29_blocks4_kernel(float *out, const unsigned char *weights, const float *input, const int8_t *pal, const float *sc,
+        uint32_t width, uint32_t outputs, uint64_t row_bytes) {
+    const uint32_t lane = threadIdx.x & 31u; const uint32_t token = blockIdx.y;
+    const uint64_t row = (uint64_t)blockIdx.x * 8u + (threadIdx.x >> 5u);
+    if (row >= outputs) return;
+    input += (uint64_t)token * width; out += (uint64_t)token * outputs;
+    const uint32_t blocks = width / 32u, j = (lane & 7u) * 4u; float acc = 0.0f;
+#pragma unroll 4
+    for (uint32_t b = lane / 8u; b < blocks; b += 4u) {
+        const v41_p29_dec d = v41_p29_decode(weights + row * row_bytes + (uint64_t)b * 29u, lane & 7u, pal, sc);
+        const float *x = input + b * 32u + j;
+        acc = __builtin_fmaf(V41_P29_DOT(d, x, 3, 1, 2, 0), d.sc, acc);
+    }
+    acc = warp_sum_f32(acc);
+    if (lane == 0u) out[row] = ROUND ? v41_bf16(acc) : acc;
+}
+__global__ static void v41_p29_pair_kernel(float *out_a, float *out_b, const unsigned char *w_a, const unsigned char *w_b, const float *input,
+        const int8_t *pal_a, const float *sc_a, const int8_t *pal_b, const float *sc_b, uint32_t width, uint32_t rows_a, uint32_t rows_b, uint64_t row_bytes) {
+    const uint32_t lane = threadIdx.x & 31u, row_idx = blockIdx.x * 8u + (threadIdx.x >> 5u), total = rows_a + rows_b;
+    if (row_idx >= total) return;
+    const bool second = row_idx >= rows_a; const uint64_t row = second ? (uint64_t)(row_idx - rows_a) : (uint64_t)row_idx;
+    const unsigned char *w = second ? w_b : w_a; const int8_t *pal = second ? pal_b : pal_a; const float *sc = second ? sc_b : sc_a;
+    const uint32_t blocks = width / 32u, j = (lane & 7u) * 4u; float acc = 0.0f;
+#pragma unroll 4
+    for (uint32_t b = lane / 8u; b < blocks; b += 4u) {
+        const v41_p29_dec d = v41_p29_decode(w + row * row_bytes + (uint64_t)b * 29u, lane & 7u, pal, sc);
+        const float *x = input + b * 32u + j;
+        acc = __builtin_fmaf(V41_P29_DOT(d, x, 3, 1, 2, 0), d.sc, acc);
+    }
+    acc = warp_sum_f32(acc);
+    if (lane == 0u) (second ? out_b : out_a)[row] = acc;
+}
+__global__ static void v41_p29_pair_swiglu_bf16_kernel(float *gate_out, float *up_out, float *mid_out, const unsigned char *gw, const unsigned char *uw,
+        const float *input, const int8_t *pal_g, const float *sc_g, const int8_t *pal_u, const float *sc_u,
+        uint32_t width, uint32_t outputs, uint64_t row_bytes, float clamp) {
+    const uint32_t lane = threadIdx.x & 31u; const uint32_t row = (uint64_t)blockIdx.x * 8u + (threadIdx.x >> 5u);
+    if (row >= outputs) return;
+    const uint32_t blocks = width / 32u, j = (lane & 7u) * 4u; float acc_g = 0.0f, acc_u = 0.0f;
+#pragma unroll 4
+    for (uint32_t b = lane / 8u; b < blocks; b += 4u) {
+        const v41_p29_dec dg = v41_p29_decode(gw + row * row_bytes + (uint64_t)b * 29u, lane & 7u, pal_g, sc_g);
+        const v41_p29_dec du = v41_p29_decode(uw + row * row_bytes + (uint64_t)b * 29u, lane & 7u, pal_u, sc_u);
+        const float *x = input + b * 32u + j;
+        acc_g = __builtin_fmaf(V41_P29_DOT(dg, x, 3, 1, 2, 0), dg.sc, acc_g);
+        acc_u = __builtin_fmaf(V41_P29_DOT(du, x, 3, 1, 2, 0), du.sc, acc_u);
+    }
+    float g = warp_sum_f32(acc_g), u = warp_sum_f32(acc_u);
+    if (lane == 0u) {
+        g = v41_bf16(g); u = v41_bf16(u); gate_out[row] = g; up_out[row] = u;
+        if (clamp > 1.0e-6f) { g = fminf(g, clamp); u = fminf(fmaxf(u, -clamp), clamp); }
+        const float s = g / (1.0f + expf(-g));
+        mid_out[row] = v41_bf16(s * u * 1.0f);
+    }
+}
+template <bool ROUND = false>
+__global__ static void v41_p29_grouped_kernel(float *out, const unsigned char *w, const float *x, const int8_t *pal, const float *sc, int K, int M, int G) {
+    int lane = threadIdx.x & 31, row = blockIdx.x * 8 + threadIdx.x / 32;
+    if (row >= M * G) return;
+    const uint32_t token = blockIdx.y;
+    const float *in = x + ((size_t)token * G + row / M) * K;
+    out += (size_t)token * M * G;
+    float acc = 0;
+#pragma unroll 4
+    for (int b = lane / 8; b < K / 32; b += 4) {
+        const v41_p29_dec d = v41_p29_decode(w + ((size_t)row * (K / 32) + b) * 29, lane & 7, pal, sc);
+        const float *xx = in + b * 32 + (lane & 7) * 4;
+        acc = __builtin_fmaf(V41_P29_DOT(d, xx, 3, 1, 2, 0), d.sc, acc);
+    }
+    acc = warp_sum_f32(acc);
+    if (!lane) out[row] = ROUND ? v41_bf16(acc) : acc;
+}
+/* Rows of a 2-16-row batch whose native chain is 3,1,2,0 (the others are 0,1,2,3); see collab/t5/pal/s0-ord-all.out. */
+static constexpr uint32_t v41_p29_tiny_mask(uint32_t rows) {
+    return rows == 2u ? 0x2u : rows == 3u ? 0x4u : rows == 4u ? 0x8u : rows == 5u ? 0x10u : rows == 6u ? 0x28u : rows == 7u ? 0x48u :
+           rows == 8u ? 0x88u : rows == 9u ? 0x108u : rows == 10u ? 0x210u : rows == 11u ? 0x508u : rows == 12u ? 0x908u : rows == 13u ? 0x1108u :
+           rows == 14u ? 0x2108u : rows == 15u ? 0x4210u : 0xa108u;
+}
+template <uint32_t ROWS, uint32_t GROUPS, uint32_t UNROLL>
+__global__ __launch_bounds__(32) static void v41_p29_tiny_rows_kernel(float *out, const unsigned char *weights, const float *input,
+        const int8_t *pal, const float *sc, uint32_t width, uint32_t rows_per_group, uint64_t row_bytes) {
+    const uint32_t lane = threadIdx.x & 31u, row = blockIdx.x, group = row / rows_per_group, outputs = rows_per_group * GROUPS;
+    const uint32_t blocks = width / 32u, j = (lane & 7u) * 4u, mask = v41_p29_tiny_mask(ROWS);
+    float acc[ROWS] = {};
+#pragma unroll UNROLL
+    for (uint32_t b = lane / 8u; b < blocks; b += 4u) {
+        const v41_p29_dec d = v41_p29_decode(weights + (uint64_t)row * row_bytes + (uint64_t)b * 29u, lane & 7u, pal, sc);
+        if (ROWS >= 9u) {   /* wide batches: all activation loads first */
+            float xs[ROWS][4];
+#pragma unroll
+            for (uint32_t t = 0; t < ROWS; t++) {
+                const float *x = input + ((uint64_t)t * GROUPS + group) * width + (uint64_t)b * 32u + j;
+                xs[t][0] = x[0]; xs[t][1] = x[1]; xs[t][2] = x[2]; xs[t][3] = x[3];
+            }
+#pragma unroll
+            for (uint32_t t = 0; t < ROWS; t++)
+                acc[t] = __builtin_fmaf(((mask >> t) & 1u) ? V41_P29_DOT(d, xs[t], 3, 1, 2, 0) : V41_P29_DOT(d, xs[t], 0, 1, 2, 3), d.sc, acc[t]);
+        } else {
+#pragma unroll
+            for (uint32_t t = 0; t < ROWS; t++) {
+                const float *x = input + ((uint64_t)t * GROUPS + group) * width + (uint64_t)b * 32u + j;
+                acc[t] = __builtin_fmaf(((mask >> t) & 1u) ? V41_P29_DOT(d, x, 3, 1, 2, 0) : V41_P29_DOT(d, x, 0, 1, 2, 3), d.sc, acc[t]);
+            }
+        }
+    }
+#pragma unroll
+    for (uint32_t t = 0; t < ROWS; t++) {
+        const float total = warp_sum_f32(acc[t]);
+        if (lane == 0u) out[(uint64_t)t * outputs + row] = total;
+    }
+}
+template <uint32_t GROUPS>
+static int v41_p29_tiny_rows_launch(float *out, const v41_p29_entry *e, const float *input, uint32_t width, uint32_t rows_per_group, uint32_t rows) {
+    const uint32_t outputs = rows_per_group * GROUPS; const uint64_t rb = (uint64_t)(width / 32u) * 29u;
+#define V41_P29_TINY(R, U) case R: v41_p29_tiny_rows_kernel<R, GROUPS, U><<<outputs, 32u>>>(out, e->w, input, e->pal, e->sc, width, rows_per_group, rb); break;
+    switch (rows) {
+        V41_P29_TINY(2u, 4u) V41_P29_TINY(3u, 4u) V41_P29_TINY(4u, 4u) V41_P29_TINY(5u, 2u) V41_P29_TINY(6u, 2u) V41_P29_TINY(7u, 2u) V41_P29_TINY(8u, 2u)
+        V41_P29_TINY(9u, 2u) V41_P29_TINY(10u, 2u) V41_P29_TINY(11u, 2u) V41_P29_TINY(12u, 1u) V41_P29_TINY(13u, 1u) V41_P29_TINY(14u, 1u) V41_P29_TINY(15u, 1u) V41_P29_TINY(16u, 1u)
+        default: return 0;
+    }
+#undef V41_P29_TINY
+    return cuda_ok(cudaGetLastError(), "V4.1 packed tiny-row Q8 projection");
+}
+template <uint32_t GROUPS>
+static int v41_q8_f32_tiny_rows_launch(float *out, const unsigned char *weights,
+        const float *input, uint32_t width, uint32_t rows_per_group,
+        uint32_t rows, uint64_t row_bytes) {
+    const int mode = v41_p29_mode();
+    const v41_p29_entry *e = (mode && rows >= 2u && rows <= 16u && row_bytes == (uint64_t)(width / 32u) * 34u)
+        ? v41_p29_get(weights, (uint64_t)rows_per_group * GROUPS * (width / 32u)) : NULL;
+    if (!e) return v41_q8_f32_tiny_rows_launch_native<GROUPS>(out, weights, input, width, rows_per_group, rows, row_bytes);
+    if (!v41_p29_tiny_rows_launch<GROUPS>(out, e, input, width, rows_per_group, rows)) return 0;
+    if (mode == 2) {
+        const uint64_t n = (uint64_t)rows * rows_per_group * GROUPS; float *s = v41_p29_scratch(n);
+        if (!s || !v41_q8_f32_tiny_rows_launch_native<GROUPS>(s, weights, input, width, rows_per_group, rows, row_bytes)) return 0;
+        char what[48]; snprintf(what, sizeof(what), "tiny rows=%u groups=%u width=%u", rows, GROUPS, width);
+        v41_p29_compare(what, out, s, n);
+    }
+    return 1;
 }
 
 /* Opt-in shape log for the Q8 blocks4 decode projections: which shapes are
@@ -2262,6 +2506,22 @@ extern "C" int ds4_gpu_dsv41_q8_projection_pair_rows(
         model_map, offset_b, bytes_b, "V4.1 Q8 pair B");
     if (!wa || !wb) return 0;
     const uint32_t total = outputs_a + outputs_b;
+    const int p29 = v41_p29_mode();
+    const v41_p29_entry *pa = p29 ? v41_p29_get(wa, (uint64_t)outputs_a * (width / 32u)) : NULL;
+    const v41_p29_entry *pb = pa ? v41_p29_get(wb, (uint64_t)outputs_b * (width / 32u)) : NULL;
+    if (pa && pb) {
+        v41_p29_pair_kernel<<<(total + 7u) / 8u, 256u>>>(
+            (float *)out_a->ptr, (float *)out_b->ptr, pa->w, pb->w, (const float *)in->ptr,
+            pa->pal, pa->sc, pb->pal, pb->sc, width, outputs_a, outputs_b, (uint64_t)(width / 32u) * 29u);
+        if (p29 == 2) {
+            float *sb = v41_p29_scratch(total);
+            if (!sb) return 0;
+            v41_q8_f32_blocks4_pair_kernel<<<(total + 7u) / 8u, 256u>>>(sb, sb + outputs_a, wa, wb,
+                (const float *)in->ptr, width, outputs_a, outputs_b, row_bytes);
+            v41_p29_compare("q_a+kv pair a", (const float *)out_a->ptr, sb, outputs_a);
+            v41_p29_compare("q_a+kv pair b", (const float *)out_b->ptr, sb + outputs_a, outputs_b);
+        }
+    } else
     v41_q8_f32_blocks4_pair_kernel<<<(total + 7u) / 8u, 256u>>>(
         (float *)out_a->ptr, (float *)out_b->ptr, wa, wb,
         (const float *)in->ptr, width, outputs_a, outputs_b, row_bytes);
@@ -2554,6 +2814,22 @@ extern "C" int ds4_gpu_dsv41_q8_projection_rows(ds4_gpu_tensor *out, const void 
             const char *v = getenv("DS4_ROCM_V41_Q8_DECODE_ROUND");
             decode_round = (v && v[0] == '0') ? 0 : 1;
         }
+        const int p29 = v41_p29_mode();
+        const v41_p29_entry *pe = p29 ? v41_p29_get(weights, (uint64_t)outputs * (width / 32u)) : NULL;
+        const bool rnd = decode_round && g_q8_round_request != 0;
+        if (pe) {
+            const uint64_t prb = (uint64_t)(width / 32u) * 29u, nrb = (uint64_t)(width / 32u) * 34u;
+            if (rnd) v41_p29_blocks4_kernel<true><<<(outputs + 7u) / 8u, 256u>>>((float *)out->ptr, pe->w, (const float *)in->ptr, pe->pal, pe->sc, width, outputs, prb);
+            else v41_p29_blocks4_kernel<<<(outputs + 7u) / 8u, 256u>>>((float *)out->ptr, pe->w, (const float *)in->ptr, pe->pal, pe->sc, width, outputs, prb);
+            if (p29 == 2) {
+                float *sb = v41_p29_scratch(outputs);
+                if (!sb) return 0;
+                if (rnd) v41_q8_f32_blocks4_kernel<true><<<(outputs + 7u) / 8u, 256u>>>(sb, weights, (const float *)in->ptr, width, outputs, nrb);
+                else v41_q8_f32_blocks4_kernel<<<(outputs + 7u) / 8u, 256u>>>(sb, weights, (const float *)in->ptr, width, outputs, nrb);
+                v41_p29_compare(rnd ? "single row (bf16)" : "single row", (const float *)out->ptr, sb, outputs);
+            }
+            if (rnd) rounded_in_kernel = 1;
+        } else
         if (decode_round && g_q8_round_request != 0) {
             v41_q8_f32_blocks4_kernel<true><<<(outputs + 7u) / 8u, 256u>>>(
                 (float *)out->ptr, weights, (const float *)in->ptr,
@@ -2652,6 +2928,23 @@ extern "C" int ds4_gpu_dsv41_shared_gate_up_swiglu_bf16_rows(
     const unsigned char *uw = (const unsigned char *)cuda_model_range_ptr(
         model_map, up_offset, weight_bytes, "V4.1 shared up Q8");
     if (!gw || !uw) return 0;
+    const int p29 = v41_p29_mode();
+    const v41_p29_entry *pg = p29 ? v41_p29_get(gw, (uint64_t)outputs * (width / 32u)) : NULL;
+    const v41_p29_entry *pu = pg ? v41_p29_get(uw, (uint64_t)outputs * (width / 32u)) : NULL;
+    if (pg && pu) {
+        v41_p29_pair_swiglu_bf16_kernel<<<(outputs + 7u) / 8u, 256u>>>(
+            (float *)gate->ptr, (float *)up->ptr, (float *)mid->ptr, pg->w, pu->w, (const float *)in->ptr,
+            pg->pal, pg->sc, pu->pal, pu->sc, width, outputs, (uint64_t)(width / 32u) * 29u, clamp);
+        if (p29 == 2) {
+            float *sb = v41_p29_scratch(3ull * outputs);
+            if (!sb) return 0;
+            v41_q8_f32_pair_swiglu_bf16_kernel<<<(outputs + 7u) / 8u, 256u>>>(sb, sb + outputs, sb + 2ull * outputs,
+                gw, uw, (const float *)in->ptr, width, outputs, (uint64_t)(width / 32u) * 34u, clamp);
+            v41_p29_compare("shared gate", (const float *)gate->ptr, sb, outputs);
+            v41_p29_compare("shared up", (const float *)up->ptr, sb + outputs, outputs);
+            v41_p29_compare("shared mid", (const float *)mid->ptr, sb + 2ull * outputs, outputs);
+        }
+    } else
     v41_q8_f32_pair_swiglu_bf16_kernel<<<(outputs + 7u) / 8u, 256u>>>(
         (float *)gate->ptr, (float *)up->ptr, (float *)mid->ptr,
         gw, uw, (const float *)in->ptr, width, outputs,
@@ -2845,6 +3138,20 @@ extern "C" int ds4_gpu_dsv41_attention_output_batch(ds4_gpu_tensor *out, ds4_gpu
     if (n_tokens == 1u && ds4_rocm_is_gfx1151()) {
         static int fuse = -1;
         if (fuse < 0) { const char *v = getenv("DS4_ROCM_V41_NORM_FUSE"); fuse = !(v && v[0] == '0'); }
+        const int p29 = v41_p29_mode();
+        const v41_p29_entry *pe = p29 ? v41_p29_get(a, UINT64_C(8192) * 128u) : NULL;
+        if (pe) {
+            if (fuse) v41_p29_grouped_kernel<true><<<1024u, 256u>>>((float *)low->ptr, pe->w, (const float *)heads->ptr, pe->pal, pe->sc, 4096, 1024, 8);
+            else v41_p29_grouped_kernel<<<1024u, 256u>>>((float *)low->ptr, pe->w, (const float *)heads->ptr, pe->pal, pe->sc, 4096, 1024, 8);
+            if (p29 == 2) {
+                float *sb = v41_p29_scratch(8192u);
+                if (!sb) return 0;
+                if (fuse) v41_grouped_q8_f32_blocks4_kernel<true><<<1024u, 256u>>>(sb, a, (const float *)heads->ptr, 4096, 1024, 8);
+                else v41_grouped_q8_f32_blocks4_kernel<<<1024u, 256u>>>(sb, a, (const float *)heads->ptr, 4096, 1024, 8);
+                v41_p29_compare("attention output A", (const float *)low->ptr, sb, 8192u);
+            }
+            if (fuse) low_rounded = true;
+        } else
         if (fuse) {
             v41_grouped_q8_f32_blocks4_kernel<true><<<1024u, 256u>>>(
                 (float *)low->ptr, a, (const float *)heads->ptr, 4096, 1024, 8);
@@ -2883,6 +3190,17 @@ extern "C" int ds4_gpu_dsv41_attention_output_batch(ds4_gpu_tensor *out, ds4_gpu
         v41_q8b4_prefetch_publish();
         v41_q8b4_prefetch_publish();
     v41_q8b4_log_shape("attn_out_up", 8192u, 5120u, UINT64_C(256) * 34u, n_tokens);
+    const int p29 = v41_p29_mode();
+    const v41_p29_entry *pe = p29 ? v41_p29_get(b, UINT64_C(5120) * 256u) : NULL;
+    if (pe) {
+        v41_p29_blocks4_kernel<<<640u, 256u>>>((float *)out->ptr, pe->w, (const float *)low->ptr, pe->pal, pe->sc, 8192u, 5120u, UINT64_C(256) * 29u);
+        if (p29 == 2) {
+            float *sb = v41_p29_scratch(5120u);
+            if (!sb) return 0;
+            v41_q8_f32_blocks4_kernel<<<640u, 256u>>>(sb, b, (const float *)low->ptr, 8192u, 5120u, UINT64_C(256) * 34u);
+            v41_p29_compare("attention output B", (const float *)out->ptr, sb, 5120u);
+        }
+    } else
     v41_q8_f32_blocks4_kernel<<<640u, 256u>>>(
             (float *)out->ptr, b, (const float *)low->ptr,
             8192u, 5120u, UINT64_C(256) * 34u);
