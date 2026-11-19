@@ -2225,7 +2225,9 @@ static uint64_t g_v41_p29_slot_cap[8];
 static long g_v41_p29_slot_holds[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
 static uint64_t g_v41_p29_bytes, g_v41_p29_native_bytes, g_v41_p29_checks, g_v41_p29_bad, g_v41_p29_refused, g_v41_p29_unpacks, g_v41_p29_unpack_bytes;
 static double g_v41_p29_pack_sec;
+static int g_v41_p29_registered;   /* registration was attempted for the current model */
 static void v41_p29_report(void) {
+    if (g_v41_p29_t.empty() && !g_v41_p29_refused) return;
     uint64_t slots = 0; for (int f = 0; f < 8; f++) if (g_v41_p29_slot[f]) slots += g_v41_p29_slot_cap[f];
     fprintf(stderr, "ds4: V4.1 packed dense Q8: %zu tensors, %.2f GiB packed for %.2f GiB native (%.1f s to pack), %llu refused, unpack scratch %.0f MiB, "
             "%llu unpacks (%.2f GiB), checks %llu, mismatching %llu\n",
@@ -2253,11 +2255,29 @@ static bool v41_p29_find(const void *map, uint64_t offset, uint64_t bytes, v41_p
     if (index) *index = it->second;
     return true;
 }
+/* Called whenever the native model ranges are dropped: a later model at the same mapping address must not find these. */
+static void v41_p29_release_all(void) {
+    if (!g_v41_p29_t.empty()) v41_p29_report();
+    for (const v41_p29_tensor &t : g_v41_p29_t) { if (t.w) cudaFree(t.w); if (t.pal) cudaFree(t.pal); if (t.sc) cudaFree(t.sc); if (t.scw) cudaFree(t.scw); }
+    g_v41_p29_t.clear(); g_v41_p29_by_off.clear();
+    for (int f = 0; f < 8; f++) { if (g_v41_p29_slot[f]) cudaFree(g_v41_p29_slot[f]); g_v41_p29_slot[f] = NULL; g_v41_p29_slot_cap[f] = 0; g_v41_p29_slot_holds[f] = -1; }
+    g_v41_p29_bytes = g_v41_p29_native_bytes = 0; g_v41_p29_registered = 0;
+}
+/* Device bytes the packed layout really saves (native minus packed minus the unpack buffers); the caller's
+ * estimate is returned until registration has run, and never exceeded afterwards. */
+extern "C" uint64_t ds4_gpu_dsv41_p29_saved_bytes(uint64_t estimate) {
+    if (!g_v41_p29_registered) return estimate;
+    uint64_t slots = UINT64_C(16) << 20; for (int f = 0; f < 8; f++) slots += g_v41_p29_slot_cap[f];
+    const uint64_t gross = g_v41_p29_native_bytes - g_v41_p29_bytes, net = gross > slots ? gross - slots : 0;
+    return net < estimate ? net : estimate;
+}
 /* Packs one dense Q8 tensor from the host mapping; the tensor is then never loaded in its native layout.
  * Returns 0 when the format does not apply (the caller keeps the native path). */
 extern "C" int ds4_gpu_dsv41_p29_register(const void *model_map, uint64_t model_size, uint64_t offset, uint64_t bytes, uint32_t family) {
     const int mode = v41_p29_mode();
-    if (!mode || !model_map || family >= 8u || !bytes || bytes % 34u || offset > model_size || bytes > model_size - offset || !ds4_rocm_is_gfx1151()) return 0;
+    if (!mode) return 0;
+    g_v41_p29_registered = 1;
+    if (!model_map || family >= 8u || !bytes || bytes % 34u || offset > model_size || bytes > model_size - offset || !ds4_rocm_is_gfx1151()) return 0;
     if (v41_p29_find(model_map, offset, bytes, NULL, NULL)) return 1;
     const auto t0 = std::chrono::steady_clock::now();
     const uint64_t blocks = bytes / 34u; const unsigned char *host = (const unsigned char *)model_map + offset;

@@ -3382,7 +3382,8 @@ static uint64_t ds41_p29_saved_bytes(const ds4_model *m) {
     uint64_t scratch = 0;
     for (int f = 0; f < 8; f++) scratch += slot[f];
     const uint64_t saved = native / 34u * 5u, overhead = scratch + (uint64_t)m->n_tensors * 0 + UINT64_C(16) * 1048576u;
-    return saved > overhead ? saved - overhead : 0;
+    /* Tensors the backend declined stay native: once it has registered them, credit what was really saved. */
+    return ds4_gpu_dsv41_p29_saved_bytes(saved > overhead ? saved - overhead : 0);
 }
 #endif
 

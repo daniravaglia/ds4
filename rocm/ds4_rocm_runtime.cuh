@@ -7545,7 +7545,9 @@ static int cuda_model_copy_chunked(const void *model_map, uint64_t model_size, u
     return 1;
 }
 
+static void v41_p29_release_all(void);
 static void cuda_model_range_release_ranges_only(void) {
+    v41_p29_release_all();   /* packed dense tensors belong to the same model mapping */
     for (const cuda_model_range &r : g_model_ranges) {
         if (r.host_registered && r.registered_base) {
             (void)cudaHostUnregister(r.registered_base);
