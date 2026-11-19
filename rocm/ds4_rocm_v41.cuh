@@ -1232,7 +1232,18 @@ extern "C" int ds4_gpu_dsv41_indexer_topk_batch(ds4_gpu_tensor *selected, const 
         batch_min = v && v[0] ? atoi(v) : 512;
         if (batch_min < 512) batch_min = 512;
     }
-    if (ds4_rocm_is_gfx1151() && rows >= 2u && rows <= 32u && width <= 65536u &&
+    /* The batched kernels have no 65536-row limit (8-way candidate tree, 32-bit
+     * indices); the old cap sent every row of the ratio-1 decoder layers to its
+     * own sort above 65536 context tokens. Identical frontier logits and text
+     * at 70K/96K/120K (2026-11-19). DS4_ROCM_V41_TOPK_BATCH_MAX_WIDTH=65536
+     * restores it. */
+    static uint32_t batch_max_width = 0;
+    if (!batch_max_width) {
+        const char *v = getenv("DS4_ROCM_V41_TOPK_BATCH_MAX_WIDTH");
+        const long n = v && v[0] ? atol(v) : 1048576L;
+        batch_max_width = n < 4096L ? 4096u : (uint32_t)n;
+    }
+    if (ds4_rocm_is_gfx1151() && rows >= 2u && rows <= 32u && width <= batch_max_width &&
         (start + 1u) / ratio > (uint32_t)batch_min)
         return v41_indexer_topk_causal_batch((uint32_t *)selected->ptr, (const float *)scores->ptr,
                                              width, rows, start, ratio);
@@ -2290,7 +2301,7 @@ __global__ static void v41_count_diff_kernel(const float *a, const float *b, uin
 extern "C" int ds4_gpu_dsv41_attention_fp4_batch(ds4_gpu_tensor *heads, const void *model_map,
         uint64_t model_size, uint64_t sinks_offset, ds4_gpu_tensor *q, const ds4_gpu_tensor *ring,
         const ds4_gpu_tensor *chunk, const ds4_gpu_tensor *comp_kv, const ds4_gpu_tensor *topk,
-        uint32_t n_tokens, uint32_t pos0, uint32_t n_comp, uint32_t top_k, uint32_t window,
+        uint64_t *pack_ticket, uint32_t n_tokens, uint32_t pos0, uint32_t n_comp, uint32_t top_k, uint32_t window,
         uint32_t ratio, uint32_t n_head, uint32_t head_dim) {
     static int on = -1;
     if (on < 0) {
@@ -2313,7 +2324,15 @@ extern "C" int ds4_gpu_dsv41_attention_fp4_batch(ds4_gpu_tensor *heads, const vo
     if (!sinks) return 0;
     static uint8_t *codes = NULL, *scales = NULL;
     static uint32_t cap_rows = 0;
+    /* Tickets distinguish successive users of the shared packed scratch.
+     * A new sweep starts at zero, as does each KV publication layer. */
+    static uint64_t generation = 0;
+    static const void *source = NULL;
+    static uint32_t packed_rows = 0;
+    static const bool reuse = !getenv("DS4_ROCM_V41_SWEEP_FP4") ||
+                              strcmp(getenv("DS4_ROCM_V41_SWEEP_FP4"), "0") != 0;
     if (n_comp > cap_rows) {
+        source = NULL;
         if (codes) (void)cudaFree(codes);
         if (scales) (void)cudaFree(scales);
         codes = scales = NULL; cap_rows = 0;
@@ -2344,7 +2363,15 @@ extern "C" int ds4_gpu_dsv41_attention_fp4_batch(ds4_gpu_tensor *heads, const vo
         if (tmp) (void)cudaFree(tmp);
         if (cnt) (void)cudaFree(cnt);
     }
-    if (ds41_v41_fp4_store((const float *)comp_kv->ptr, codes, scales, n_values, 16u, 1)) return 0;
+    if (!reuse || !pack_ticket || !*pack_ticket || *pack_ticket != generation ||
+        source != comp_kv->ptr || packed_rows != n_comp) {
+        source = NULL;
+        if (++generation == 0) ++generation;
+        if (ds41_v41_fp4_store((const float *)comp_kv->ptr, codes, scales, n_values, 16u, 1)) return 0;
+        source = comp_kv->ptr;
+        packed_rows = n_comp;
+        if (pack_ticket) *pack_ticket = generation;
+    }
     const ds41_fp4_rows comp = {codes, scales};
     if (ds41_v41_attention((float *)q->ptr, (const float *)ring->ptr, (const float *)chunk->ptr,
             window, 0u, comp, (const uint32_t *)topk->ptr, top_k, ratio, sinks,

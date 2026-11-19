@@ -42290,7 +42290,11 @@ static bool ds41_index_batch(ds41_gpu_graph *g, const ds4_model *m,
 }
 
 static bool ds41_attention_batch(ds41_gpu_graph *g, const ds4_model *m,
-                                  const ds4_layer_weights *l, uint32_t il, uint32_t count) {
+                                  const ds4_layer_weights *l, uint32_t il, uint32_t count,
+                                  uint64_t *pack_ticket) {
+#ifndef DS4_ROCM_BUILD
+    (void)pack_ticket;
+#endif
     const uint32_t start = g->pos, ratio = ds4_layer_compress_ratio(il);
     const uint32_t owner = il < 8 ? 0u : il < 14 ? 1u : il < 20 ? 2u : 3u;
     const uint32_t n_comp = ratio ? (start + count) / ratio : 0;
@@ -42328,6 +42332,8 @@ static bool ds41_attention_batch(ds41_gpu_graph *g, const ds4_model *m,
         ratio == 2u &&
 #endif
         !getenv("DS4_METAL_DISABLE_V41_BATCH_COMPRESS");
+    /* A KV source can overwrite rows already present in the packing scratch. */
+    if (pack_ticket && ds41_kv_source(il)) *pack_ticket = 0;
     if (batch_publish && !ds41_attention_publish_batch(g, b, m, l, il, start, count)) return false;
     ds41_sub("attn publish batch");
     for (uint32_t t = 0; (!batch_index || !batch_publish) && t < count; t++) {
@@ -42386,7 +42392,7 @@ static bool ds41_attention_batch(ds41_gpu_graph *g, const ds4_model *m,
         ok = g->tp_world == 1u && !(g->draft && g->draft->verify_rows) &&
             ds4_gpu_dsv41_attention_fp4_batch(b->heads, m->map, m->size,
             sinks, b->q, g->window[il], b->kv, g->compressed[owner], b->selected_comp,
-            count, start, n_comp, DS4_N_INDEXER_TOP_K, 128, ratio, heads, DS4_N_HEAD_DIM) != 0;
+            pack_ticket, count, start, n_comp, DS4_N_INDEXER_TOP_K, 128, ratio, heads, DS4_N_HEAD_DIM) != 0;
         if (!ok)
 #endif
         ok = ds4_gpu_attention_indexed_mixed_batch_heads_tensor(b->heads, m->map, m->size,
@@ -44855,6 +44861,7 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
                               ds4_session_progress_fn progress, void *progress_ud,
                               int total, ds4_session_cancel_fn cancel, void *cancel_ud,
                               bool encoder_only, bool resume_encoder) {
+    uint64_t pack_ticket = 0; /* Valid only within this sweep. */
     const uint32_t encoder_chunk = ds41_encoder_chunk_cap(g, total_count);
     const bool wide = total_count > encoder_chunk;
     if ((!g->valid && !resume_encoder) || !total_count || (wide && total_count > g->carry_cap) ||
@@ -45179,7 +45186,8 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
                 ok = ds41_attention_project_batch(g, m, l, count);
                 ds41_sub("attn projections");
                 DS41_STAGE("attention projections");
-                if (ok && batch_core) ok = ds41_attention_batch(g, m, l, il, count);
+                if (ok && batch_core) ok = ds41_attention_batch(g, m, l, il, count,
+                    wide ? NULL : &pack_ticket);
                 for (uint32_t t = 0; ok && !batch_core && t < count; t++) {
                     row.pos = start + t;
 #define DS41_USE_ATTN_ROW(name, width) row.name = g->rows_view[t].name;
@@ -45581,7 +45589,7 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step_batch(ds41_gpu_graph *const *graphs
         const bool batch_output = false;
 #endif
         if (ok && batch_attention)
-            ok = ds41_attention_batch(g, model, l, il, rows);
+            ok = ds41_attention_batch(g, model, l, il, rows, NULL);
         for (int i = 0; ok && i < count; i++) {
             ds41_gpu_graph row = *graphs[i];
             row.pos = positions[i];
