@@ -242,6 +242,9 @@ int ds4_gpu_cache_model_range(const void *model_map, uint64_t model_size, uint64
 #if defined(DS4_ROCM_BUILD) || defined(__HIP_PLATFORM_AMD__)
 /* V4.1 resident startup: exact new arenas on gfx1151, registered primary file only. */
 int ds4_gpu_cache_model_range_exact(const void *model_map, uint64_t model_size, uint64_t offset, uint64_t bytes, const char *label);
+/* ROCm V4.1: hold one dense Q8_0 tensor as packed 29-byte blocks instead of its native layout (DS4_ROCM_V41_DENSE_P29=1).
+ * Returns 0 when the tensor must be loaded natively. family = 0..7, one per dense tensor of a layer. */
+int ds4_gpu_dsv41_p29_register(const void *model_map, uint64_t model_size, uint64_t offset, uint64_t bytes, uint32_t family);
 /* Finish primary V4.1 startup uploads; later uploads recreate their staging pool. */
 int ds4_gpu_release_model_upload_staging(const void *model_map, uint64_t model_size);
 #endif

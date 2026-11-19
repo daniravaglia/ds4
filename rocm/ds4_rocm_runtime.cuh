@@ -6271,7 +6271,11 @@ static int cuda_stream_selected_apply(
     return 1;
 }
 
+/* Dense V4.1 tensors held only as packed 29-byte blocks: native-layout bytes on demand (rocm/ds4_rocm_v41.cuh). */
+static const char *v41_p29_native_view(const void *map, uint64_t offset, uint64_t bytes);
+
 static const char *cuda_model_ptr(const void *model_map, uint64_t offset) {
+    if (const char *p29 = v41_p29_native_view(model_map, offset, 0)) return p29;
     const char *owned = cuda_model_image_ptr(model_map, offset);
     if (owned) return owned;
     if (model_map == g_model_host_base && g_model_device_base) return g_model_device_base + offset;
@@ -6307,6 +6311,7 @@ static const char *cuda_model_range_copy_uncached(
 
 static const char *cuda_model_range_ptr(const void *model_map, uint64_t offset, uint64_t bytes, const char *what) {
     if (bytes == 0) return cuda_model_ptr(model_map, offset);
+    if (const char *p29 = v41_p29_native_view(model_map, offset, bytes)) return p29;
     const char *image_ptr =
         cuda_model_image_range_ptr(model_map, offset, bytes);
     if (image_ptr) return image_ptr;

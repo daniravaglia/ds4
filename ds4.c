@@ -3353,6 +3353,39 @@ typedef struct {
     uint64_t end;
 } accelerator_tensor_span;
 
+#ifdef DS4_ROCM_BUILD
+/* The eight dense Q8_0 tensors of a V4.1 layer that the ROCm backend can hold as packed 29-byte blocks. */
+static int ds41_p29_family(const ds4_tensor *t) {
+    static const char *const suffix[8] = {
+        ".attn_q_a.weight", ".attn_q_b.weight", ".attn_kv.weight", ".attn_output_a.weight", ".attn_output_b.weight",
+        ".ffn_gate_shexp.weight", ".ffn_up_shexp.weight", ".ffn_down_shexp.weight",
+    };
+    if (DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_DEEPSEEK41 || t->type != DS4_TENSOR_Q8_0 || t->ndim != 2 ||
+        t->bytes % 34u || !ds4_str_starts_with(t->name, "blk.")) return -1;
+    for (int f = 0; f < 8; f++) {
+        const size_t n = strlen(suffix[f]);
+        if (t->name.len > n && !memcmp(t->name.ptr + t->name.len - n, suffix[f], n)) return f;
+    }
+    return -1;
+}
+/* Device bytes saved by the packed layout: 5 of every 34, less one unpack buffer per family. */
+static uint64_t ds41_p29_saved_bytes(const ds4_model *m) {
+    const char *v = getenv("DS4_ROCM_V41_DENSE_P29");
+    if (!v || v[0] != '1' || !m) return 0;
+    uint64_t native = 0, slot[8] = {0};
+    for (uint64_t i = 0; i < m->n_tensors; i++) {
+        const int f = ds41_p29_family(&m->tensors[i]);
+        if (f < 0) continue;
+        native += m->tensors[i].bytes;
+        if (m->tensors[i].bytes > slot[f]) slot[f] = m->tensors[i].bytes;
+    }
+    uint64_t scratch = 0;
+    for (int f = 0; f < 8; f++) scratch += slot[f];
+    const uint64_t saved = native / 34u * 5u, overhead = scratch + (uint64_t)m->n_tensors * 0 + UINT64_C(16) * 1048576u;
+    return saved > overhead ? saved - overhead : 0;
+}
+#endif
+
 static int accelerator_tensor_span_cmp(const void *a, const void *b) {
     const accelerator_tensor_span *sa = a;
     const accelerator_tensor_span *sb = b;
@@ -3449,6 +3482,11 @@ static bool accelerator_prepare_model_tensor_spans(const ds4_model *m,
 #ifdef DS4_ROCM_BUILD
         if (!accelerator_span_filter_contains(t->abs_offset, t->bytes,
                                               span_offsets, span_sizes, span_count)) continue;
+        {
+            /* Packed dense Q8: the tensor is never loaded in its native layout. */
+            const int family = ds41_p29_family(t);
+            if (family >= 0 && ds4_gpu_dsv41_p29_register(m->map, m->size, t->abs_offset, t->bytes, (uint32_t)family)) continue;
+        }
         spans[nspan++] = (accelerator_tensor_span){
             .off = t->abs_offset, .end = t->abs_offset + t->bytes,
         };
@@ -74510,6 +74548,12 @@ static bool ds41_memory_admit_for_host(ds4_engine *e, uint64_t graph_bytes,
     if (budget > recommended) budget = recommended;
     uint64_t weights = g_tp_shard_model_bytes ? g_tp_shard_model_bytes : e->model.size;
     if (e->ssd_streaming && !weights_streaming_non_routed_bytes(&e->weights, &weights)) return false;
+#ifdef DS4_ROCM_BUILD
+    if (e->ssd_streaming && !g_tp_shard_model_bytes) {
+        const uint64_t saved = ds41_p29_saved_bytes(&e->model);
+        weights = weights > saved ? weights - saved : 0;
+    }
+#endif
     weights = ds4_add_sat_u64(weights, e->vision_model.size);
     weights = ds4_add_sat_u64(weights, ds41_engine_support_bytes(e));
     const uint64_t fixed = ds4_add_sat_u64(weights,

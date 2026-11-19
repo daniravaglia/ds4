@@ -2212,74 +2212,152 @@ static int v41_q8_f32_tiny_rows_launch_native(float *out, const unsigned char *w
  * out the multiply-add order the native kernels compile to, so results are bit-identical.
  * DS4_ROCM_V41_DENSE_P29_CHECK=1 runs the native kernel after every packed launch and compares the outputs.
  * Both copies stay resident in this stage. */
+#include <chrono>
+#include <map>
 #include <thread>
-#include <unordered_map>
-struct v41_p29_entry { unsigned char *w; int8_t *pal; float *sc; };
-static std::unordered_map<const unsigned char *, v41_p29_entry> g_v41_p29;
-static uint64_t g_v41_p29_bytes, g_v41_p29_native_bytes, g_v41_p29_checks, g_v41_p29_bad, g_v41_p29_refused;
+#include <sys/mman.h>
+struct v41_p29_entry { unsigned char *w; int8_t *pal; float *sc; };          /* what a kernel needs; w may be a row sub-view */
+struct v41_p29_tensor { const void *map; const unsigned char *host; uint64_t off, bytes; unsigned char *w; int8_t *pal; float *sc; uint16_t *scw; uint32_t family; bool unpack_checked; };
+static std::vector<v41_p29_tensor> g_v41_p29_t;
+static std::map<std::pair<uintptr_t, uint64_t>, size_t> g_v41_p29_by_off;
+static unsigned char *g_v41_p29_slot[8];
+static uint64_t g_v41_p29_slot_cap[8];
+static long g_v41_p29_slot_holds[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+static uint64_t g_v41_p29_bytes, g_v41_p29_native_bytes, g_v41_p29_checks, g_v41_p29_bad, g_v41_p29_refused, g_v41_p29_unpacks, g_v41_p29_unpack_bytes;
+static double g_v41_p29_pack_sec;
 static void v41_p29_report(void) {
-    fprintf(stderr, "ds4: V4.1 packed dense Q8: %zu tensors, %.2f GiB packed for %.2f GiB native, %llu refused, checks %llu, mismatching %llu\n",
-            g_v41_p29.size(), (double)g_v41_p29_bytes / 1073741824.0, (double)g_v41_p29_native_bytes / 1073741824.0,
-            (unsigned long long)g_v41_p29_refused, (unsigned long long)g_v41_p29_checks, (unsigned long long)g_v41_p29_bad);
+    uint64_t slots = 0; for (int f = 0; f < 8; f++) if (g_v41_p29_slot[f]) slots += g_v41_p29_slot_cap[f];
+    fprintf(stderr, "ds4: V4.1 packed dense Q8: %zu tensors, %.2f GiB packed for %.2f GiB native (%.1f s to pack), %llu refused, unpack scratch %.0f MiB, "
+            "%llu unpacks (%.2f GiB), checks %llu, mismatching %llu\n",
+            g_v41_p29_t.size(), (double)g_v41_p29_bytes / 1073741824.0, (double)g_v41_p29_native_bytes / 1073741824.0, g_v41_p29_pack_sec,
+            (unsigned long long)g_v41_p29_refused, (double)slots / 1048576.0, (unsigned long long)g_v41_p29_unpacks,
+            (double)g_v41_p29_unpack_bytes / 1073741824.0, (unsigned long long)g_v41_p29_checks, (unsigned long long)g_v41_p29_bad);
 }
 static int v41_p29_mode(void) {
     static int m = -1;
     if (m < 0) {
         const char *v = getenv("DS4_ROCM_V41_DENSE_P29"), *c = getenv("DS4_ROCM_V41_DENSE_P29_CHECK");
         m = (v && v[0] == '1') ? ((c && c[0] == '1') ? 2 : 1) : 0;
-        if (m) { fprintf(stderr, "ds4: V4.1 packed dense Q8 (29-byte blocks) %s\n", m == 2 ? "with per-call check" : "active"); atexit(v41_p29_report); }
+        if (m) { fprintf(stderr, "ds4: V4.1 packed dense Q8 (29-byte blocks, single copy) %s\n", m == 2 ? "with per-call check" : "active"); atexit(v41_p29_report); }
     }
     return m;
 }
-/* Returns the packed copy for the native device range, building it on first use; NULL keeps the tensor native. */
-static const v41_p29_entry *v41_p29_get(const unsigned char *native, uint64_t blocks) {
-    auto it = g_v41_p29.find(native);
-    if (it != g_v41_p29.end()) return it->second.w ? &it->second : NULL;
-    v41_p29_entry e = {NULL, NULL, NULL};
-    std::vector<unsigned char> host(blocks * 34u);
-    if (cudaDeviceSynchronize() != cudaSuccess || cudaMemcpy(host.data(), native, host.size(), cudaMemcpyDeviceToHost) != cudaSuccess) {
-        (void)cudaGetLastError(); g_v41_p29[native] = e; g_v41_p29_refused++; return NULL;
-    }
-    /* Scale table and one palette per scale mantissa. */
+static bool v41_p29_find(const void *map, uint64_t offset, uint64_t bytes, v41_p29_entry *view, size_t *index) {
+    if (g_v41_p29_t.empty()) return false;
+    auto it = g_v41_p29_by_off.upper_bound({(uintptr_t)map, offset});
+    if (it == g_v41_p29_by_off.begin()) return false;
+    --it;
+    const v41_p29_tensor &t = g_v41_p29_t[it->second];
+    if (t.map != map || offset < t.off || bytes > t.bytes || offset - t.off > t.bytes - bytes || (offset - t.off) % 34u) return false;
+    if (view) { view->w = t.w + (offset - t.off) / 34u * 29u; view->pal = t.pal; view->sc = t.sc; }
+    if (index) *index = it->second;
+    return true;
+}
+/* Packs one dense Q8 tensor from the host mapping; the tensor is then never loaded in its native layout.
+ * Returns 0 when the format does not apply (the caller keeps the native path). */
+extern "C" int ds4_gpu_dsv41_p29_register(const void *model_map, uint64_t model_size, uint64_t offset, uint64_t bytes, uint32_t family) {
+    const int mode = v41_p29_mode();
+    if (!mode || !model_map || family >= 8u || !bytes || bytes % 34u || offset > model_size || bytes > model_size - offset || !ds4_rocm_is_gfx1151()) return 0;
+    if (v41_p29_find(model_map, offset, bytes, NULL, NULL)) return 1;
+    const auto t0 = std::chrono::steady_clock::now();
+    const uint64_t blocks = bytes / 34u; const unsigned char *host = (const unsigned char *)model_map + offset;
     std::vector<int> sid(65536, -1); std::vector<uint16_t> scales; std::vector<unsigned char> used(1024u * 256u, 0);
     for (uint64_t i = 0; i < blocks; i++) {
-        const unsigned char *b = &host[i * 34u]; const uint16_t s = (uint16_t)(b[0] | (b[1] << 8));
+        const unsigned char *b = host + i * 34u; const uint16_t s = (uint16_t)(b[0] | (b[1] << 8));
         if (sid[s] < 0) { sid[s] = (int)scales.size(); scales.push_back(s); }
         unsigned char *u = &used[(size_t)(s & 1023u) * 256u];
         for (int q = 0; q < 32; q++) u[b[2 + q]] = 1;
     }
-    std::vector<unsigned char> enc(1024u * 256u, 0); std::vector<int8_t> pal(256u * 81u, 0); std::vector<float> sc(256u, 0.0f);
+    std::vector<unsigned char> enc(1024u * 256u, 0); std::vector<int8_t> pal(256u * 81u, 0); std::vector<float> sc(256u, 0.0f); std::vector<uint16_t> scw(256u, 0);
     bool fits = scales.size() <= 256u;
     for (size_t i = 0; fits && i < scales.size(); i++) {
         const uint32_t m = scales[i] & 1023u; uint32_t n = 0;
         for (uint32_t v = 0; v < 256u; v++) if (used[(size_t)m * 256u + v]) { if (n >= 81u) { fits = false; break; } enc[(size_t)m * 256u + v] = (unsigned char)n; pal[i * 81u + n] = (int8_t)v; n++; }
-        _Float16 h; memcpy(&h, &scales[i], 2); sc[i] = (float)h;
+        _Float16 h; memcpy(&h, &scales[i], 2); sc[i] = (float)h; scw[i] = scales[i];
     }
-    if (!fits) { g_v41_p29[native] = e; g_v41_p29_refused++; return NULL; }
+    if (!fits) { g_v41_p29_refused++; return 0; }
     std::vector<unsigned char> packed(blocks * 29u, 0);
-    const unsigned threads = 8u; std::vector<std::thread> pool;
+    const unsigned threads = 8u; std::vector<std::thread> pool; std::vector<uint64_t> bad(threads, 0);
     for (unsigned t = 0; t < threads; t++) pool.emplace_back([&, t] {
         for (uint64_t i = blocks * t / threads, end = blocks * (t + 1u) / threads; i < end; i++) {
-            const unsigned char *b = &host[i * 34u]; unsigned char *o = &packed[i * 29u];
+            const unsigned char *b = host + i * 34u; unsigned char *o = &packed[i * 29u];
             const uint16_t s = (uint16_t)(b[0] | (b[1] << 8)); const unsigned char *en = &enc[(size_t)(s & 1023u) * 256u];
             o[0] = (unsigned char)sid[s];
             for (uint32_t l = 0; l < 8u; l++) {
                 const uint32_t v = en[b[2 + l * 4]] | ((uint32_t)en[b[3 + l * 4]] << 7) | ((uint32_t)en[b[4 + l * 4]] << 14) | ((uint32_t)en[b[5 + l * 4]] << 21);
                 const uint32_t bit = 28u * l; unsigned char *p = o + 1u + (bit >> 3); uint32_t w; memcpy(&w, p, 4); w |= v << (bit & 7u); memcpy(p, &w, 4);
             }
+            if (mode == 2) {   /* host round trip */
+                const int8_t *tb = &pal[(size_t)o[0] * 81u];
+                if (scw[o[0]] != s) bad[t]++;
+                for (uint32_t l = 0; l < 8u; l++) {
+                    const uint32_t bit = 28u * l; uint32_t w; memcpy(&w, o + 1u + (bit >> 3), 4); const uint32_t v = (w >> (bit & 7u)) & 0xfffffffu;
+                    if ((unsigned char)tb[v & 127u] != b[2 + l * 4] || (unsigned char)tb[(v >> 7) & 127u] != b[3 + l * 4] ||
+                        (unsigned char)tb[(v >> 14) & 127u] != b[4 + l * 4] || (unsigned char)tb[v >> 21] != b[5 + l * 4]) bad[t]++;
+                }
+            }
         }
     });
     for (auto &th : pool) th.join();
-    void *dw = NULL, *dp = NULL, *ds = NULL;
-    if (cudaMalloc(&dw, packed.size() + 8u) != cudaSuccess || cudaMalloc(&dp, pal.size()) != cudaSuccess || cudaMalloc(&ds, 1024u) != cudaSuccess ||
-        cudaMemcpy(dw, packed.data(), packed.size(), cudaMemcpyHostToDevice) != cudaSuccess ||
-        cudaMemcpy(dp, pal.data(), pal.size(), cudaMemcpyHostToDevice) != cudaSuccess || cudaMemcpy(ds, sc.data(), 1024u, cudaMemcpyHostToDevice) != cudaSuccess) {
-        (void)cudaGetLastError(); if (dw) cudaFree(dw); if (dp) cudaFree(dp); if (ds) cudaFree(ds);
-        g_v41_p29[native] = e; g_v41_p29_refused++; return NULL;
+    for (uint64_t b : bad) if (b) { fprintf(stderr, "ds4: V4.1 packed dense Q8: host round trip FAILED at offset %llu; tensor stays native\n", (unsigned long long)offset); g_v41_p29_refused++; g_v41_p29_bad++; return 0; }
+    void *dw = NULL, *dp = NULL, *ds = NULL, *dc = NULL;
+    if (cudaMalloc(&dw, packed.size() + 8u) != cudaSuccess || cudaMalloc(&dp, pal.size()) != cudaSuccess || cudaMalloc(&ds, 1024u) != cudaSuccess || cudaMalloc(&dc, 512u) != cudaSuccess ||
+        cudaMemcpy(dw, packed.data(), packed.size(), cudaMemcpyHostToDevice) != cudaSuccess || cudaMemcpy(dp, pal.data(), pal.size(), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(ds, sc.data(), 1024u, cudaMemcpyHostToDevice) != cudaSuccess || cudaMemcpy(dc, scw.data(), 512u, cudaMemcpyHostToDevice) != cudaSuccess) {
+        (void)cudaGetLastError(); if (dw) cudaFree(dw); if (dp) cudaFree(dp); if (ds) cudaFree(ds); if (dc) cudaFree(dc);
+        g_v41_p29_refused++; return 0;
     }
-    e.w = (unsigned char *)dw; e.pal = (int8_t *)dp; e.sc = (float *)ds;
-    g_v41_p29_bytes += packed.size(); g_v41_p29_native_bytes += host.size();
-    return &(g_v41_p29[native] = e);
+    /* The source pages were read through the mapping; hand them back. */
+    { const uintptr_t pg = 4096u, a = ((uintptr_t)host) & ~(pg - 1u), z = ((uintptr_t)host + bytes + pg - 1u) & ~(pg - 1u); (void)madvise((void *)a, z - a, MADV_DONTNEED); }
+    if (g_model_fd >= 0) (void)posix_fadvise(g_model_fd, (off_t)offset, (off_t)bytes, POSIX_FADV_DONTNEED);
+    g_v41_p29_by_off[{(uintptr_t)model_map, offset}] = g_v41_p29_t.size();
+    g_v41_p29_t.push_back({model_map, host, offset, bytes, (unsigned char *)dw, (int8_t *)dp, (float *)ds, (uint16_t *)dc, family, false});
+    if (bytes > g_v41_p29_slot_cap[family]) {
+        if (g_v41_p29_slot[family]) { cudaFree(g_v41_p29_slot[family]); g_v41_p29_slot[family] = NULL; g_v41_p29_slot_holds[family] = -1; }
+        g_v41_p29_slot_cap[family] = bytes;
+    }
+    g_v41_p29_bytes += packed.size(); g_v41_p29_native_bytes += bytes; g_model_range_bytes += packed.size();
+    g_v41_p29_pack_sec += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    return 1;
+}
+__global__ static void v41_p29_unpack_kernel(unsigned char *dst, const unsigned char *src, const uint16_t *scw, const int8_t *pal, uint64_t blocks) {
+    const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x, blk = i >> 3u; const uint32_t l = (uint32_t)(i & 7u);
+    if (blk >= blocks) return;
+    const unsigned char *p = src + blk * 29u; unsigned char *o = dst + blk * 34u; const uint32_t sid = p[0], bit = 28u * l;
+    const unsigned char *f = p + 1u + (bit >> 3u);
+    const uint32_t v = (((uint32_t)f[0] | ((uint32_t)f[1] << 8) | ((uint32_t)f[2] << 16) | ((uint32_t)f[3] << 24)) >> (bit & 7u)) & 0xfffffffu;
+    const int8_t *t = pal + sid * 81u; unsigned char *q = o + 2u + l * 4u;
+    q[0] = (unsigned char)t[v & 127u]; q[1] = (unsigned char)t[(v >> 7u) & 127u]; q[2] = (unsigned char)t[(v >> 14u) & 127u]; q[3] = (unsigned char)t[v >> 21u];
+    if (l == 0u) { const uint16_t s = scw[sid]; o[0] = (unsigned char)(s & 255u); o[1] = (unsigned char)(s >> 8u); }
+}
+/* Native-layout bytes of a packed tensor (or a row-aligned part of it) for the kernels that still read Q8_0 blocks:
+ * unpacked into one scratch buffer per tensor family, reused while the same tensor is asked for again. The unpack
+ * and its reader are queued on the same stream, so a later unpack into the slot cannot overtake the reader. */
+static const char *v41_p29_native_view(const void *map, uint64_t offset, uint64_t bytes) {
+    size_t idx = 0;
+    if (g_v41_p29_t.empty() || !v41_p29_find(map, offset, bytes ? bytes : 34u, NULL, &idx)) return NULL;
+    v41_p29_tensor &t = g_v41_p29_t[idx]; const uint32_t f = t.family;
+    if (!g_v41_p29_slot[f]) {
+        void *p = NULL;
+        if (cudaMalloc(&p, g_v41_p29_slot_cap[f]) != cudaSuccess) { (void)cudaGetLastError(); fprintf(stderr, "ds4: V4.1 packed dense Q8: unpack scratch allocation failed\n"); return NULL; }
+        g_v41_p29_slot[f] = (unsigned char *)p; g_v41_p29_slot_holds[f] = -1;
+    }
+    if (g_v41_p29_slot_holds[f] != (long)idx) {
+        const uint64_t blocks = t.bytes / 34u;
+        v41_p29_unpack_kernel<<<(unsigned)((blocks * 8u + 255u) / 256u), 256u>>>(g_v41_p29_slot[f], t.w, t.scw, t.pal, blocks);
+        if (!cuda_ok(cudaGetLastError(), "V4.1 packed dense Q8 unpack")) return NULL;
+        g_v41_p29_slot_holds[f] = (long)idx; g_v41_p29_unpacks++; g_v41_p29_unpack_bytes += t.bytes;
+        if (v41_p29_mode() == 2 && !t.unpack_checked) {
+            std::vector<unsigned char> got(t.bytes);
+            if (cudaDeviceSynchronize() != cudaSuccess || cudaMemcpy(got.data(), g_v41_p29_slot[f], t.bytes, cudaMemcpyDeviceToHost) != cudaSuccess ||
+                memcmp(got.data(), t.host, t.bytes) != 0) {
+                (void)cudaGetLastError(); g_v41_p29_bad++;
+                fprintf(stderr, "ds4: V4.1 packed dense Q8: device unpack MISMATCH at offset %llu\n", (unsigned long long)t.off);
+            }
+            g_v41_p29_checks++; t.unpack_checked = true;
+        }
+    }
+    return (const char *)g_v41_p29_slot[f] + (offset - t.off);
 }
 static float *v41_p29_scratch(uint64_t floats) {
     static float *buf; static uint64_t cap;
@@ -2433,15 +2511,13 @@ static int v41_p29_tiny_rows_launch(float *out, const v41_p29_entry *e, const fl
 template <uint32_t GROUPS>
 static int v41_q8_f32_tiny_rows_launch(float *out, const unsigned char *weights,
         const float *input, uint32_t width, uint32_t rows_per_group,
-        uint32_t rows, uint64_t row_bytes) {
-    const int mode = v41_p29_mode();
-    const v41_p29_entry *e = (mode && rows >= 2u && rows <= 16u && row_bytes == (uint64_t)(width / 32u) * 34u)
-        ? v41_p29_get(weights, (uint64_t)rows_per_group * GROUPS * (width / 32u)) : NULL;
-    if (!e) return v41_q8_f32_tiny_rows_launch_native<GROUPS>(out, weights, input, width, rows_per_group, rows, row_bytes);
+        uint32_t rows, uint64_t row_bytes, const v41_p29_entry *e = NULL) {
+    /* e: packed view of the same rows; weights may then be NULL unless the per-call check is on. */
+    if (!e || rows < 2u || rows > 16u) return weights ? v41_q8_f32_tiny_rows_launch_native<GROUPS>(out, weights, input, width, rows_per_group, rows, row_bytes) : 0;
     if (!v41_p29_tiny_rows_launch<GROUPS>(out, e, input, width, rows_per_group, rows)) return 0;
-    if (mode == 2) {
+    if (v41_p29_mode() == 2) {
         const uint64_t n = (uint64_t)rows * rows_per_group * GROUPS; float *s = v41_p29_scratch(n);
-        if (!s || !v41_q8_f32_tiny_rows_launch_native<GROUPS>(s, weights, input, width, rows_per_group, rows, row_bytes)) return 0;
+        if (!s || !weights || !v41_q8_f32_tiny_rows_launch_native<GROUPS>(s, weights, input, width, rows_per_group, rows, row_bytes)) return 0;
         char what[48]; snprintf(what, sizeof(what), "tiny rows=%u groups=%u width=%u", rows, GROUPS, width);
         v41_p29_compare(what, out, s, n);
     }
@@ -2500,15 +2576,18 @@ extern "C" int ds4_gpu_dsv41_q8_projection_pair_rows(
         !cuda_u64_mul_checked(row_bytes, outputs_b, &bytes_b) ||
         !cuda_model_range_fits(model_size, offset_a, bytes_a) ||
         !cuda_model_range_fits(model_size, offset_b, bytes_b)) return 0;
-    const unsigned char *wa = (const unsigned char *)cuda_model_range_ptr(
-        model_map, offset_a, bytes_a, "V4.1 Q8 pair A");
-    const unsigned char *wb = (const unsigned char *)cuda_model_range_ptr(
-        model_map, offset_b, bytes_b, "V4.1 Q8 pair B");
-    if (!wa || !wb) return 0;
-    const uint32_t total = outputs_a + outputs_b;
     const int p29 = v41_p29_mode();
-    const v41_p29_entry *pa = p29 ? v41_p29_get(wa, (uint64_t)outputs_a * (width / 32u)) : NULL;
-    const v41_p29_entry *pb = pa ? v41_p29_get(wb, (uint64_t)outputs_b * (width / 32u)) : NULL;
+    v41_p29_entry p29a, p29b;
+    const bool packed = p29 && v41_p29_find(model_map, offset_a, bytes_a, &p29a, NULL) &&
+                        v41_p29_find(model_map, offset_b, bytes_b, &p29b, NULL);
+    const bool need_native = !packed || p29 == 2;
+    const unsigned char *wa = need_native ? (const unsigned char *)cuda_model_range_ptr(
+        model_map, offset_a, bytes_a, "V4.1 Q8 pair A") : NULL;
+    const unsigned char *wb = need_native ? (const unsigned char *)cuda_model_range_ptr(
+        model_map, offset_b, bytes_b, "V4.1 Q8 pair B") : NULL;
+    if (need_native && (!wa || !wb)) return 0;
+    const uint32_t total = outputs_a + outputs_b;
+    const v41_p29_entry *pa = packed ? &p29a : NULL, *pb = packed ? &p29b : NULL;
     if (pa && pb) {
         v41_p29_pair_kernel<<<(total + 7u) / 8u, 256u>>>(
             (float *)out_a->ptr, (float *)out_b->ptr, pa->w, pb->w, (const float *)in->ptr,
@@ -2793,9 +2872,17 @@ extern "C" int ds4_gpu_dsv41_q8_projection_rows(ds4_gpu_tensor *out, const void 
         !cuda_u64_mul3_checked(width / 32u, outputs, 34u, &weight_bytes) ||
         !cuda_model_range_fits(model_size, weight_offset, weight_bytes) ||
         !cuda_tensor_has_elems2(in, width, rows, 4u) || !cuda_tensor_has_elems2(out, outputs, rows, 4u)) return 0;
-    const unsigned char *weights = (const unsigned char *)cuda_model_range_ptr(
-        model_map, weight_offset, weight_bytes, "V4.1 Q8 projection");
-    if (!weights) return 0;
+    /* Packed 29-byte blocks serve one row and the 2-16-row tiny kernel; every other branch reads native blocks. */
+    const int p29m = v41_p29_mode();
+    v41_p29_entry p29v;
+    const bool p29_fp16 = !g_quality_mode && rows >= v41_dense_f16_min_rows() && rows <= 2048u &&
+        width % 256u == 0u && outputs % 256u == 0u && v41_dense_f16_enabled();
+    const bool p29_packed = p29m && !p29_fp16 && ds4_rocm_is_gfx1151() && rows <= 16u &&
+        (rows == 1u || rows <= v41_tiny_rows_max()) &&
+        v41_p29_find(model_map, weight_offset, weight_bytes, &p29v, NULL);
+    const unsigned char *weights = (!p29_packed || p29m == 2) ? (const unsigned char *)cuda_model_range_ptr(
+        model_map, weight_offset, weight_bytes, "V4.1 Q8 projection") : NULL;
+    if (!weights && (!p29_packed || p29m == 2)) return 0;
     /* Opt-in: round to bf16 inside the rowtile epilogue and report it with a
      * return value of 2 so the caller can drop its separate rounding pass. */
     const bool want_bf16 = ds4_q8_bf16_fused() && g_q8_round_request != 0;
@@ -2815,7 +2902,7 @@ extern "C" int ds4_gpu_dsv41_q8_projection_rows(ds4_gpu_tensor *out, const void 
             decode_round = (v && v[0] == '0') ? 0 : 1;
         }
         const int p29 = v41_p29_mode();
-        const v41_p29_entry *pe = p29 ? v41_p29_get(weights, (uint64_t)outputs * (width / 32u)) : NULL;
+        const v41_p29_entry *pe = p29_packed ? &p29v : NULL;
         const bool rnd = decode_round && g_q8_round_request != 0;
         if (pe) {
             const uint64_t prb = (uint64_t)(width / 32u) * 29u, nrb = (uint64_t)(width / 32u) * 34u;
@@ -2842,7 +2929,7 @@ extern "C" int ds4_gpu_dsv41_q8_projection_rows(ds4_gpu_tensor *out, const void 
     } else if (rows <= v41_tiny_rows_max() && ds4_rocm_is_gfx1151()) {
         return v41_q8_f32_tiny_rows_launch<1u>((float *)out->ptr, weights,
             (const float *)in->ptr, width, outputs, rows,
-            (uint64_t)(width / 32u) * 34u);
+            (uint64_t)(width / 32u) * 34u, p29_packed ? &p29v : NULL);
     } else if (!g_quality_mode && width == 1280u && (outputs == 32768u || outputs == 16384u) && rows >= 32u && rows <= 2048u && ds4_rocm_is_gfx1151()) {
         /* Query-B, including contiguous two-rank weight slices.
          * This numerical path rounds activations and decoded Q8 weights to
@@ -2923,14 +3010,17 @@ extern "C" int ds4_gpu_dsv41_shared_gate_up_swiglu_bf16_rows(
         !cuda_tensor_has_elems2(gate, outputs, 1u, 4u) ||
         !cuda_tensor_has_elems2(up, outputs, 1u, 4u) ||
         !cuda_tensor_has_elems2(mid, outputs, 1u, 4u)) return 0;
-    const unsigned char *gw = (const unsigned char *)cuda_model_range_ptr(
-        model_map, gate_offset, weight_bytes, "V4.1 shared gate Q8");
-    const unsigned char *uw = (const unsigned char *)cuda_model_range_ptr(
-        model_map, up_offset, weight_bytes, "V4.1 shared up Q8");
-    if (!gw || !uw) return 0;
     const int p29 = v41_p29_mode();
-    const v41_p29_entry *pg = p29 ? v41_p29_get(gw, (uint64_t)outputs * (width / 32u)) : NULL;
-    const v41_p29_entry *pu = pg ? v41_p29_get(uw, (uint64_t)outputs * (width / 32u)) : NULL;
+    v41_p29_entry p29g, p29u;
+    const bool packed = p29 && v41_p29_find(model_map, gate_offset, weight_bytes, &p29g, NULL) &&
+                        v41_p29_find(model_map, up_offset, weight_bytes, &p29u, NULL);
+    const bool need_native = !packed || p29 == 2;
+    const unsigned char *gw = need_native ? (const unsigned char *)cuda_model_range_ptr(
+        model_map, gate_offset, weight_bytes, "V4.1 shared gate Q8") : NULL;
+    const unsigned char *uw = need_native ? (const unsigned char *)cuda_model_range_ptr(
+        model_map, up_offset, weight_bytes, "V4.1 shared up Q8") : NULL;
+    if (need_native && (!gw || !uw)) return 0;
+    const v41_p29_entry *pg = packed ? &p29g : NULL, *pu = packed ? &p29u : NULL;
     if (pg && pu) {
         v41_p29_pair_swiglu_bf16_kernel<<<(outputs + 7u) / 8u, 256u>>>(
             (float *)gate->ptr, (float *)up->ptr, (float *)mid->ptr, pg->w, pu->w, (const float *)in->ptr,
@@ -3112,17 +3202,23 @@ extern "C" int ds4_gpu_dsv41_attention_output_batch(ds4_gpu_tensor *out, ds4_gpu
         !cuda_model_range_fits(model_size, out_b_offset, b_bytes) ||
         !cuda_tensor_has_elems2(heads, n_tokens, 32768u, 4u) ||
         !cuda_tensor_has_elems2(low, n_tokens, 8192u, 4u) || !cuda_tensor_has_elems2(out, n_tokens, 5120u, 4u)) return 0;
-    const unsigned char *a = (const unsigned char *)cuda_model_range_ptr(model_map, out_a_offset, a_bytes, "V4.1 attn_out_a");
-    const unsigned char *b = (const unsigned char *)cuda_model_range_ptr(model_map, out_b_offset, b_bytes, "V4.1 attn_out_b");
-    if (!a || !b) return 0;
+    const int p29m = v41_p29_mode();
+    v41_p29_entry p29a, p29b;
+    const bool p29_packed = p29m && ds4_rocm_is_gfx1151() && n_tokens <= 16u &&
+        (n_tokens == 1u || n_tokens <= v41_tiny_rows_max()) &&
+        v41_p29_find(model_map, out_a_offset, a_bytes, &p29a, NULL) && v41_p29_find(model_map, out_b_offset, b_bytes, &p29b, NULL);
+    const bool need_native = !p29_packed || p29m == 2;
+    const unsigned char *a = need_native ? (const unsigned char *)cuda_model_range_ptr(model_map, out_a_offset, a_bytes, "V4.1 attn_out_a") : NULL;
+    const unsigned char *b = need_native ? (const unsigned char *)cuda_model_range_ptr(model_map, out_b_offset, b_bytes, "V4.1 attn_out_b") : NULL;
+    if (need_native && (!a || !b)) return 0;
     if (n_tokens >= 2u && n_tokens <= v41_tiny_rows_max() && ds4_rocm_is_gfx1151()) {
         if (!v41_q8_f32_tiny_rows_launch<8u>((float *)low->ptr, a,
                 (const float *)heads->ptr, 4096u, 1024u, n_tokens,
-                UINT64_C(128) * 34u) ||
+                UINT64_C(128) * 34u, p29_packed ? &p29a : NULL) ||
             !ds4_gpu_dsv41_quantize(low, 8192u, n_tokens, DS4_V41_BF16) ||
             !v41_q8_f32_tiny_rows_launch<1u>((float *)out->ptr, b,
                 (const float *)low->ptr, 8192u, 5120u, n_tokens,
-                UINT64_C(256) * 34u)) return 0;
+                UINT64_C(256) * 34u, p29_packed ? &p29b : NULL)) return 0;
         return 1;
     }
     if (!g_quality_mode && n_tokens >= v41_dense_f16_min_rows() && n_tokens <= 2048u &&
@@ -3139,7 +3235,7 @@ extern "C" int ds4_gpu_dsv41_attention_output_batch(ds4_gpu_tensor *out, ds4_gpu
         static int fuse = -1;
         if (fuse < 0) { const char *v = getenv("DS4_ROCM_V41_NORM_FUSE"); fuse = !(v && v[0] == '0'); }
         const int p29 = v41_p29_mode();
-        const v41_p29_entry *pe = p29 ? v41_p29_get(a, UINT64_C(8192) * 128u) : NULL;
+        const v41_p29_entry *pe = p29_packed ? &p29a : NULL;
         if (pe) {
             if (fuse) v41_p29_grouped_kernel<true><<<1024u, 256u>>>((float *)low->ptr, pe->w, (const float *)heads->ptr, pe->pal, pe->sc, 4096, 1024, 8);
             else v41_p29_grouped_kernel<<<1024u, 256u>>>((float *)low->ptr, pe->w, (const float *)heads->ptr, pe->pal, pe->sc, 4096, 1024, 8);
@@ -3191,7 +3287,7 @@ extern "C" int ds4_gpu_dsv41_attention_output_batch(ds4_gpu_tensor *out, ds4_gpu
         v41_q8b4_prefetch_publish();
     v41_q8b4_log_shape("attn_out_up", 8192u, 5120u, UINT64_C(256) * 34u, n_tokens);
     const int p29 = v41_p29_mode();
-    const v41_p29_entry *pe = p29 ? v41_p29_get(b, UINT64_C(5120) * 256u) : NULL;
+    const v41_p29_entry *pe = p29_packed ? &p29b : NULL;
     if (pe) {
         v41_p29_blocks4_kernel<<<640u, 256u>>>((float *)out->ptr, pe->w, (const float *)low->ptr, pe->pal, pe->sc, 8192u, 5120u, UINT64_C(256) * 29u);
         if (p29 == 2) {
