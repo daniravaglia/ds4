@@ -44213,7 +44213,16 @@ static void ds41_stream_predict_route(ds41_gpu_graph *g, const ds4_model *m,
     }
     if (!ds41_stage_predict_enabled() || basis < ds41_stage_predict_min_rows() ||
         il + 1u >= DS4_N_LAYER ||
-        g->image_count || g->tp_world != 1u || !ds41_selective_stage_enabled(g, count)) return;
+        g->tp_world != 1u || !ds41_selective_stage_enabled(g, count)) return;
+    if (g->image_count) {
+        /* Images earlier in the history do not affect routing of a later all-text chunk: predict when the chunk
+         * starts at or after the end of the last image span (DS4_ROCM_V41_IMAGE_HISTORY_PREDICT=0 restores). */
+        static int on = -1;
+        if (on < 0) { const char *v = getenv("DS4_ROCM_V41_IMAGE_HISTORY_PREDICT"); on = v && v[0] == '1'; }
+        if (!on) return;
+        const ds4_vision_span *last = &g->images[g->image_count - 1];
+        if (g->pos < (uint64_t)last->token_start + last->embedding.token_count) return;
+    }
     const ds4_layer_weights *next = l + 1;
     if (!next->ffn_gate_inp || !next->ffn_exp_probs_b || !next->ffn_gate_exps) return;
     if (g_ds41_pred.cap < g->prefill_cap) {
