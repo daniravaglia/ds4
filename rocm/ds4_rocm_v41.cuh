@@ -2204,14 +2204,15 @@ static int v41_q8_f32_tiny_rows_launch_native(float *out, const unsigned char *w
     return cuda_ok(cudaGetLastError(), "V4.1 tiny-row Q8 projection");
 }
 
-/* ===== Packed dense Q8, 29-byte blocks ("P29"), experiment behind DS4_ROCM_V41_DENSE_P29=1 =====
+/* ===== Packed dense Q8, 29-byte blocks ("P29"); default, DS4_ROCM_V41_DENSE_P29=0 restores the native layout =====
  * Lossless re-encoding of Q8_0 blocks of the dense V4.1 tensors: byte 0 = index into the tensor's table of
  * FP16 scale words, then eight 28-bit fields (one per lane of the blocks4 layout), each four 7-bit indices
  * into the palette of int8 values that occur with that scale's mantissa. The kernels below keep the lane
  * ownership, the per-lane accumulation chain and the wave reduction of their native counterparts, and spell
  * out the multiply-add order the native kernels compile to, so results are bit-identical.
  * DS4_ROCM_V41_DENSE_P29_CHECK=1 runs the native kernel after every packed launch and compares the outputs.
- * Both copies stay resident in this stage. */
+ * The tensors are packed from the file at load and never uploaded in their native layout; readers without a packed
+ * kernel get an unpacked view (v41_p29_native_view). */
 #include <chrono>
 #include <map>
 #include <thread>
@@ -2239,7 +2240,7 @@ static int v41_p29_mode(void) {
     static int m = -1;
     if (m < 0) {
         const char *v = getenv("DS4_ROCM_V41_DENSE_P29"), *c = getenv("DS4_ROCM_V41_DENSE_P29_CHECK");
-        m = (v && v[0] == '1') ? ((c && c[0] == '1') ? 2 : 1) : 0;
+        m = (v && v[0] == '0') ? 0 : ((c && c[0] == '1') ? 2 : 1);   /* default on; DS4_ROCM_V41_DENSE_P29=0 keeps the native layout */
         if (m) { fprintf(stderr, "ds4: V4.1 packed dense Q8 (29-byte blocks, single copy) %s\n", m == 2 ? "with per-call check" : "active"); atexit(v41_p29_report); }
     }
     return m;

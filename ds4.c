@@ -3354,6 +3354,7 @@ typedef struct {
 } accelerator_tensor_span;
 
 #ifdef DS4_ROCM_BUILD
+static uint64_t g_tp_shard_model_bytes;   /* defined below; packed dense tensors are single-machine only */
 /* The eight dense Q8_0 tensors of a V4.1 layer that the ROCm backend can hold as packed 29-byte blocks. */
 static int ds41_p29_family(const ds4_tensor *t) {
     static const char *const suffix[8] = {
@@ -3371,7 +3372,7 @@ static int ds41_p29_family(const ds4_tensor *t) {
 /* Device bytes saved by the packed layout: 5 of every 34, less one unpack buffer per family. */
 static uint64_t ds41_p29_saved_bytes(const ds4_model *m) {
     const char *v = getenv("DS4_ROCM_V41_DENSE_P29");
-    if (!v || v[0] != '1' || !m) return 0;
+    if ((v && v[0] == '0') || !m) return 0;
     uint64_t native = 0, slot[8] = {0};
     for (uint64_t i = 0; i < m->n_tensors; i++) {
         const int f = ds41_p29_family(&m->tensors[i]);
@@ -3486,7 +3487,7 @@ static bool accelerator_prepare_model_tensor_spans(const ds4_model *m,
         {
             /* Packed dense Q8: the tensor is never loaded in its native layout. */
             const int family = ds41_p29_family(t);
-            if (family >= 0 && ds4_gpu_dsv41_p29_register(m->map, m->size, t->abs_offset, t->bytes, (uint32_t)family)) continue;
+            if (family >= 0 && !g_tp_shard_model_bytes && ds4_gpu_dsv41_p29_register(m->map, m->size, t->abs_offset, t->bytes, (uint32_t)family)) continue;
         }
         spans[nspan++] = (accelerator_tensor_span){
             .off = t->abs_offset, .end = t->abs_offset + t->bytes,
