@@ -44218,7 +44218,7 @@ static void ds41_stream_predict_route(ds41_gpu_graph *g, const ds4_model *m,
         /* Images earlier in the history do not affect routing of a later all-text chunk: predict when the chunk
          * starts at or after the end of the last image span (DS4_ROCM_V41_IMAGE_HISTORY_PREDICT=0 restores). */
         static int on = -1;
-        if (on < 0) { const char *v = getenv("DS4_ROCM_V41_IMAGE_HISTORY_PREDICT"); on = v && v[0] == '1'; }
+        if (on < 0) { const char *v = getenv("DS4_ROCM_V41_IMAGE_HISTORY_PREDICT"); on = !(v && v[0] == '0'); }
         if (!on) return;
         const ds4_vision_span *last = &g->images[g->image_count - 1];
         if (g->pos < (uint64_t)last->token_start + last->embedding.token_count) return;
