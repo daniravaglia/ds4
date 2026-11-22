@@ -2238,14 +2238,18 @@ static void v41_p29_report(void) {
             (unsigned long long)g_v41_p29_refused, (double)slots / 1048576.0, (unsigned long long)g_v41_p29_unpacks,
             (double)g_v41_p29_unpack_bytes / 1073741824.0, (unsigned long long)g_v41_p29_checks, (unsigned long long)g_v41_p29_bad);
 }
-/* Experiment (opt-in, OUTPUT-CHANGING): DS4_ROCM_V41_DENSE_P25=1 re-rounds each dense tensor to at most 64 int8 levels per
+/* 25-byte dense layout (default since 2026-11-22, OUTPUT-CHANGING; DS4_ROCM_V41_DENSE_P25=0 restores the exact 29-byte
+ * layout with the file's weights, as does DS4_ROCM_V41_DENSE_P29=0 for the native layout). It re-rounds each dense tensor to at most 64 int8 levels per
  * scale mantissa ("q6": block scales kept bit for bit, levels by an optimal weighted clustering of the tensor's own
  * values) and stores 25-byte blocks: scale id + eight byte-aligned 24-bit lanes of four 6-bit palette indices.
  * DS4_ROCM_V41_DENSE_P25=q6 applies the same re-rounding but keeps the 29-byte layout (control: identical outputs).
  * DS4_ROCM_V41_DENSE_P25_HASH=1 prints one hash per tensor of the re-rounded native bytes. */
 static int v41_p25_mode(void) {
     static int m = -1;
-    if (m < 0) { const char *v = getenv("DS4_ROCM_V41_DENSE_P25"); m = !v || !v[0] || v[0] == '0' ? 0 : (v[0] == 'q' ? 2 : 1); }
+    if (m < 0) {
+        const char *v = getenv("DS4_ROCM_V41_DENSE_P25"), *p = getenv("DS4_ROCM_V41_DENSE_P29");
+        m = (p && p[0] == '0') || (v && v[0] == '0') ? 0 : (v && v[0] == 'q' ? 2 : 1);   /* default on; =0 keeps the 29-byte layout and the file's weights */
+    }
     return m;
 }
 static inline uint32_t v41_pk_bb(void) { return v41_p25_mode() == 1 ? 25u : 29u; }     /* bytes per packed block */
@@ -2308,7 +2312,7 @@ static int v41_p29_mode(void) {
         const char *v = getenv("DS4_ROCM_V41_DENSE_P29"), *c = getenv("DS4_ROCM_V41_DENSE_P29_CHECK");
         m = (v && v[0] == '0') ? 0 : ((c && c[0] == '1') ? 2 : 1);   /* default on; DS4_ROCM_V41_DENSE_P29=0 keeps the native layout */
         if (m) { fprintf(stderr, "ds4: V4.1 packed dense Q8 (%u-byte blocks, single copy%s) %s\n", v41_pk_bb(),
-                         v41_p25_mode() ? ", EXPERIMENT q6 re-rounded weights" : "", m == 2 ? "with per-call check" : "active"); atexit(v41_p29_report); }
+                         v41_p25_mode() ? ", q6 re-rounded weights" : "", m == 2 ? "with per-call check" : "active"); atexit(v41_p29_report); }
     }
     return m;
 }

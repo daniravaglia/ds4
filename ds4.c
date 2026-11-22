@@ -3369,10 +3369,13 @@ static int ds41_p29_family(const ds4_tensor *t) {
     }
     return -1;
 }
-/* Device bytes saved by the packed layout: 5 of every 34, less one unpack buffer per family. */
+/* Device bytes saved by the packed layout: 9 of every 34 with 25-byte blocks (default), 5 with 29-byte blocks
+ * (DS4_ROCM_V41_DENSE_P25=0 or =q6), less one unpack buffer per family. */
 static uint64_t ds41_p29_saved_bytes(const ds4_model *m) {
     const char *v = getenv("DS4_ROCM_V41_DENSE_P29");
     if ((v && v[0] == '0') || !m) return 0;
+    const char *v25 = getenv("DS4_ROCM_V41_DENSE_P25");
+    const uint64_t per34 = (v25 && (v25[0] == '0' || v25[0] == 'q')) ? 5u : 9u;
     uint64_t native = 0, slot[8] = {0};
     for (uint64_t i = 0; i < m->n_tensors; i++) {
         const int f = ds41_p29_family(&m->tensors[i]);
@@ -3382,7 +3385,7 @@ static uint64_t ds41_p29_saved_bytes(const ds4_model *m) {
     }
     uint64_t scratch = 0;
     for (int f = 0; f < 8; f++) scratch += slot[f];
-    const uint64_t saved = native / 34u * 5u, overhead = scratch + (uint64_t)m->n_tensors * 0 + UINT64_C(16) * 1048576u;
+    const uint64_t saved = native / 34u * per34, overhead = scratch + (uint64_t)m->n_tensors * 0 + UINT64_C(16) * 1048576u;
     /* Tensors the backend declined stay native: once it has registered them, credit what was really saved. */
     return ds4_gpu_dsv41_p29_saved_bytes(saved > overhead ? saved - overhead : 0);
 }
