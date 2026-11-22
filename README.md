@@ -20,25 +20,33 @@
 > kernel is used. Thanks to its author: most of this fork's prefill gain over its
 > parent comes from those kernels.
 >
-> Benchmark, `ds4-bench --rocm --ssd-streaming --ssd-streaming-cache-experts 92GB`,
-> prompt `speed-bench/promessi_sposi.txt`, 512 generated tokens, `make strix-halo`,
-> default settings, measured on 2026-11-15: 3 runs per engine in rotated order, page
-> cache dropped and 60 s cooldown before each run, median shown (tok/s, higher is
-> better). All three engines read the same sequential copy of
-> `DeepSeek-V4.1-Flash-1017-IQ2_XXS-Q2_K-imatrix.gguf` (see Hardware below):
+> Benchmark, `ds4-bench --rocm --ssd-streaming`, prompt
+> `speed-bench/promessi_sposi.txt`, 512 generated tokens, `make strix-halo`, default
+> settings, measured on 2026-11-22: 3 runs per engine in rotated order, page cache
+> dropped and 60 s cooldown before each run, median shown (tok/s, higher is better).
+> All three engines read the same sequential copy of
+> `DeepSeek-V4.1-Flash-1017-IQ2_XXS-Q2_K-imatrix.gguf` (see Hardware below). This
+> fork runs with `--ssd-streaming-cache-experts 10084` (the memory its packed dense
+> weights free, see below), the other two with `92GB` (9,924 experts' worth):
 >
-> | Context | Metric | this fork (`7423fae`) | kyuz0/ds4 (`2998e96`) | antirez/ds4 (`b3f5018`) |
+> | Context | Metric | this fork (`5cfd47f`) | kyuz0/ds4 (`2998e96`) | antirez/ds4 (`b3f5018`) |
 > |---|---|---|---|---|
-> | 8K | prefill | **275.1** | 215.7 | 79.4 |
-> | 8K | decode | **15.54** | 10.26 | 7.06 |
-> | 32K | prefill (8K→32K) | **587.6** | 307.8 | 102.0 |
-> | 32K | decode | **15.17** | 9.73 | 6.83 |
+> | 8K | prefill | **243.1** | 206.2 | 77.4 |
+> | 8K | decode | **16.84** | 9.63 | 6.14 |
+> | 32K | prefill (8K→32K) | **533.0** | 294.2 | 100.6 |
+> | 32K | decode | **16.72** | 9.23 | 6.01 |
 >
-> Without the page-cache drop this fork measures 328 / 660 tok/s prefill and
-> 15.5 / 15.2 tok/s decode.
+> Compare within one table only: the machine measured slower on this day than on
+> 2026-11-15, when the previous table was taken (this fork at `7423fae` 275.1 / 587.6
+> prefill and 15.54 / 15.17 decode, kyuz0 215.7 / 307.8 and 10.26 / 9.73, antirez
+> 79.4 / 102.0 and 7.06 / 6.83). That same `7423fae` build, run once on 2026-11-22
+> under the same protocol, gave 239.4 / 531.0 prefill and 14.52 / 14.01 decode; the
+> cause of the difference was not found. On the day, single runs of this fork: native
+> dense layout at `92GB` without the miss penalty 14.74 / 14.21 tok/s decode, 29-byte
+> packing with 10,004 experts 15.97 / 15.77, the default at `92GB` 16.49 / 16.97;
+> prefill is the same in all of them (242-248 / 528-535).
 >
-> **What this fork adds** (all on by default; each has an environment switch that
-> restores the previous behaviour):
+> **What this fork adds**:
 >
 > - **Prefill and appends:** FP16/BF16 matrix-core kernels for routed experts, dense
 >   projections, router and attention; selective expert staging with router-predicted
@@ -46,6 +54,23 @@
 > - **Decode:** resident experts read in place, exact E4M3 Engram projection, BF16
 >   router read, segmented-LRU expert cache, and direct expert staging (no reserved
 >   layer slots, so 92 GB holds 9,924 experts instead of 9,156).
+> - **Packed dense weights** (single-machine ROCm on gfx1151). The 320 per-layer dense
+>   Q8_0 tensors are packed in memory when the model loads; the model file is not
+>   changed. Each 34-byte block of 32 weights becomes 25 bytes: the block scale is
+>   kept bit for bit and the weights are re-rounded to at most 64 levels per scale
+>   (6-bit palette indices, per-tensor tables; RMS weight change 0.62 %). Dense
+>   weights take 4.71 GiB instead of 6.41, plain decode is about 10 % faster than
+>   with the native layout, and the freed memory holds 160 more experts
+>   (`--ssd-streaming-cache-experts 10084`). **This changes the output**, so it was
+>   gated on quality: teacher-forced perplexity +0.12 % pooled over six texts
+>   (limit set beforehand: +0.30 %), and 92 coding tasks with executable tests in
+>   Python, C, Go and Java (88 passed against 86 before; three tasks fail→pass, one
+>   pass→fail: no measurable difference). On a replay of the first 60 requests of a
+>   recorded agent session it is 3.4 % faster at equal memory. Loading takes about
+>   3.5 s longer. `DS4_ROCM_V41_DENSE_P25=0` selects the exact 29-byte packing
+>   instead (7-bit palette indices, bit-identical to the file's weights, about 3.4 %
+>   faster plain decode than native); `DS4_ROCM_V41_DENSE_P29=0` restores the native
+>   layout. Use one of the two for reproducible comparisons with the file's weights.
 > - **Prompt-lookup decoding** (server; `DS4_V41_LOOKUP=0` disables), not exercised by
 >   the benchmark above. When the model reproduces text already in the context (file
 >   rewrites, edits, tool-call arguments and syntax), the following tokens are drafted
@@ -64,18 +89,22 @@
 >   avoids SSD stalls. It changes the output, so it was gated on teacher-forced
 >   perplexity over 16 texts (pooled +0.08 %, worse on 8 of 16: noise) and gives
 >   about +4.6 % decode on a replayed agent session. Set it to 0 for reproducible
->   quality measurements; the benchmark table above was measured without it.
+>   quality measurements; the benchmark table above includes it.
 >
 > A replay of that recorded session (336 requests) runs in 8,323 s on this commit
-> against 9,827 s before the last checkpoint fix. Tested and not adopted, because they
-> measurably cost quality: dense weights below 8 bits, five routed experts instead of
-> six.
+> against 9,827 s before the last checkpoint fix (measured before the packed dense
+> weights). Tested and not adopted, because they measurably cost quality: plain
+> linear or block-float rounding of the dense weights to 4-7 bits (+0.3 % NLL or
+> more; only the palette form above, which keeps the block scales, stayed in band),
+> and five routed experts instead of six.
 >
 > Hardware: Strix Halo, 128 GB unified memory, model on a DRAM-less PCIe NVMe.
 > With SSD streaming the drive matters, and so does how the file is laid out on it:
 > the model file as first downloaded served scattered expert reads at ~1-1.6 GB/s; a
 > sequential copy of the same bytes (`dd bs=64M iflag=direct oflag=direct`) is served
-> at 4.4-6 GB/s by the same drive and is worth about 2 tok/s of decode. The TuneD
+> at 4.4-6 GB/s by the same drive and is worth about 2 tok/s of decode.
+> `gguf-tools/seqcopy.sh MODEL.gguf` makes and verifies such a copy (it needs free
+> space for a second file and leaves the original in place). The TuneD
 > profile makes no difference: `balanced` and `accelerator-performance` measured the
 > same. Speed only; output quality is checked separately with the official scorer
 > and teacher-forced perplexity.
