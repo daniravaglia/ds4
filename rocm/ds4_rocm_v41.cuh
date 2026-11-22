@@ -2227,8 +2227,10 @@ static long g_v41_p29_slot_holds[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
 static uint64_t g_v41_p29_bytes, g_v41_p29_native_bytes, g_v41_p29_checks, g_v41_p29_bad, g_v41_p29_refused, g_v41_p29_unpacks, g_v41_p29_unpack_bytes;
 static double g_v41_p29_pack_sec;
 static int g_v41_p29_registered;   /* registration was attempted for the current model */
+static double g_v41_p25_sq_change, g_v41_p25_sq_total;
 static void v41_p29_report(void) {
     if (g_v41_p29_t.empty() && !g_v41_p29_refused) return;
+    if (g_v41_p25_sq_total > 0) fprintf(stderr, "ds4: V4.1 packed dense Q8: EXPERIMENT q6 re-rounding, relative RMS weight change %.4f %%\n", 100.0 * sqrt(g_v41_p25_sq_change / g_v41_p25_sq_total));
     uint64_t slots = 0; for (int f = 0; f < 8; f++) if (g_v41_p29_slot[f]) slots += g_v41_p29_slot_cap[f];
     fprintf(stderr, "ds4: V4.1 packed dense Q8: %zu tensors, %.2f GiB packed for %.2f GiB native (%.1f s to pack), %llu refused, unpack scratch %.0f MiB, "
             "%llu unpacks (%.2f GiB), checks %llu, mismatching %llu\n",
@@ -2236,12 +2238,63 @@ static void v41_p29_report(void) {
             (unsigned long long)g_v41_p29_refused, (double)slots / 1048576.0, (unsigned long long)g_v41_p29_unpacks,
             (double)g_v41_p29_unpack_bytes / 1073741824.0, (unsigned long long)g_v41_p29_checks, (unsigned long long)g_v41_p29_bad);
 }
+/* Experiment (opt-in, OUTPUT-CHANGING): DS4_ROCM_V41_DENSE_P25=1 re-rounds each dense tensor to at most 64 int8 levels per
+ * scale mantissa ("q6": block scales kept bit for bit, levels by an optimal weighted clustering of the tensor's own
+ * values) and stores 25-byte blocks: scale id + eight byte-aligned 24-bit lanes of four 6-bit palette indices.
+ * DS4_ROCM_V41_DENSE_P25=q6 applies the same re-rounding but keeps the 29-byte layout (control: identical outputs).
+ * DS4_ROCM_V41_DENSE_P25_HASH=1 prints one hash per tensor of the re-rounded native bytes. */
+static int v41_p25_mode(void) {
+    static int m = -1;
+    if (m < 0) { const char *v = getenv("DS4_ROCM_V41_DENSE_P25"); m = !v || !v[0] || v[0] == '0' ? 0 : (v[0] == 'q' ? 2 : 1); }
+    return m;
+}
+static inline uint32_t v41_pk_bb(void) { return v41_p25_mode() == 1 ? 25u : 29u; }     /* bytes per packed block */
+static std::vector<std::vector<unsigned char>> g_v41_p25_keep;   /* re-rounded native bytes, kept only for the per-call check */
+/* q6 re-rounding of Q8_0 blocks in place; same algorithm as the quality runs (mode q6 of DS4_V41_DENSE_REQUANT_BITS). */
+static void v41_p25_q6(unsigned char *buf, uint64_t bytes) {
+    const int K = 64; const uint64_t blocks = bytes / 34u; std::vector<int> cls(1024, -1); std::vector<std::vector<double>> hist;
+    for (uint64_t b = 0; b < blocks; b++) {
+        const unsigned char *blk = buf + b * 34u; uint16_t sb; memcpy(&sb, blk, 2); _Float16 h; memcpy(&h, blk, 2);
+        const double w = (double)(float)h * (double)(float)h; int &c = cls[sb & 1023];
+        if (c < 0) { c = (int)hist.size(); hist.emplace_back(256, 0.0); }
+        double *hh = hist[(size_t)c].data(); for (int i = 0; i < 32; i++) hh[blk[2 + i] ^ 0x80] += w > 0 ? w : 1e-300;
+    }
+    std::vector<std::vector<int>> lut(hist.size(), std::vector<int>(256));
+    for (size_t c = 0; c < hist.size(); c++) {
+        std::vector<int> x; for (int v = 0; v < 256; v++) if (hist[c][v] > 0) x.push_back(v);
+        const int n = (int)x.size(); std::vector<double> cen;
+        if (n <= K) { for (int v : x) cen.push_back(v); }
+        else {
+            std::vector<double> H(n + 1, 0), HX(n + 1, 0), HXX(n + 1, 0);
+            for (int i = 0; i < n; i++) { const double p = hist[c][x[i]]; H[i + 1] = H[i] + p; HX[i + 1] = HX[i] + p * x[i]; HXX[i + 1] = HXX[i] + p * x[i] * x[i]; }
+            auto center = [&](int i, int j) { return rint((HX[j] - HX[i]) / (H[j] - H[i])); };
+            auto cost = [&](int i, int j) { const double ce = center(i, j), d = H[j] - H[i], nu = HX[j] - HX[i]; return (HXX[j] - HXX[i]) - 2 * ce * nu + ce * ce * d; };
+            std::vector<double> dp(n + 1, 1e300), nd(n + 1); dp[0] = 0; std::vector<std::vector<int>> back(K, std::vector<int>(n + 1, 0));
+            for (int k = 0; k < K; k++) {
+                std::fill(nd.begin(), nd.end(), 1e300);
+                for (int j = 1; j <= n; j++) for (int i = 0; i < j; i++) if (dp[i] < 1e299) { const double v = dp[i] + cost(i, j); if (v < nd[j]) { nd[j] = v; back[k][j] = i; } }
+                dp = nd;
+            }
+            for (int k = K - 1, j = n; k >= 0; k--) { const int i = back[k][j]; cen.push_back(center(i, j)); j = i; }
+            std::sort(cen.begin(), cen.end());
+        }
+        for (int v = 0; v < 256; v++) { double best = 1e300; int bc = v; for (double ce : cen) { const double d = (v - ce) * (v - ce); if (d < best) { best = d; bc = (int)ce; } } lut[c][v] = bc; }
+    }
+    double ch = 0, tot = 0;
+    for (uint64_t b = 0; b < blocks; b++) {
+        unsigned char *blk = buf + b * 34u; uint16_t sb; memcpy(&sb, blk, 2); _Float16 h; memcpy(&h, blk, 2);
+        const double d = (double)(float)h; const std::vector<int> &L = lut[(size_t)cls[sb & 1023]];
+        for (int i = 0; i < 32; i++) { const int o = blk[2 + i] ^ 0x80, nv = L[o]; const double e = (nv - o) * d, ov = (o - 128) * d; ch += e * e; tot += ov * ov; blk[2 + i] = (unsigned char)(nv ^ 0x80); }
+    }
+    g_v41_p25_sq_change += ch; g_v41_p25_sq_total += tot;
+}
 static int v41_p29_mode(void) {
     static int m = -1;
     if (m < 0) {
         const char *v = getenv("DS4_ROCM_V41_DENSE_P29"), *c = getenv("DS4_ROCM_V41_DENSE_P29_CHECK");
         m = (v && v[0] == '0') ? 0 : ((c && c[0] == '1') ? 2 : 1);   /* default on; DS4_ROCM_V41_DENSE_P29=0 keeps the native layout */
-        if (m) { fprintf(stderr, "ds4: V4.1 packed dense Q8 (29-byte blocks, single copy) %s\n", m == 2 ? "with per-call check" : "active"); atexit(v41_p29_report); }
+        if (m) { fprintf(stderr, "ds4: V4.1 packed dense Q8 (%u-byte blocks, single copy%s) %s\n", v41_pk_bb(),
+                         v41_p25_mode() ? ", EXPERIMENT q6 re-rounded weights" : "", m == 2 ? "with per-call check" : "active"); atexit(v41_p29_report); }
     }
     return m;
 }
@@ -2252,7 +2305,7 @@ static bool v41_p29_find(const void *map, uint64_t offset, uint64_t bytes, v41_p
     --it;
     const v41_p29_tensor &t = g_v41_p29_t[it->second];
     if (t.map != map || offset < t.off || bytes > t.bytes || offset - t.off > t.bytes - bytes || (offset - t.off) % 34u) return false;
-    if (view) { view->w = t.w + (offset - t.off) / 34u * 29u; view->pal = t.pal; view->sc = t.sc; }
+    if (view) { view->w = t.w + (offset - t.off) / 34u * v41_pk_bb(); view->pal = t.pal; view->sc = t.sc; }
     if (index) *index = it->second;
     return true;
 }
@@ -2260,7 +2313,7 @@ static bool v41_p29_find(const void *map, uint64_t offset, uint64_t bytes, v41_p
 static void v41_p29_release_all(void) {
     if (!g_v41_p29_t.empty()) v41_p29_report();
     for (const v41_p29_tensor &t : g_v41_p29_t) { if (t.w) cudaFree(t.w); if (t.pal) cudaFree(t.pal); if (t.sc) cudaFree(t.sc); if (t.scw) cudaFree(t.scw); }
-    g_v41_p29_t.clear(); g_v41_p29_by_off.clear();
+    g_v41_p29_t.clear(); g_v41_p29_by_off.clear(); g_v41_p25_keep.clear();
     for (int f = 0; f < 8; f++) { if (g_v41_p29_slot[f]) cudaFree(g_v41_p29_slot[f]); g_v41_p29_slot[f] = NULL; g_v41_p29_slot_cap[f] = 0; g_v41_p29_slot_holds[f] = -1; }
     g_v41_p29_bytes = g_v41_p29_native_bytes = 0; g_v41_p29_registered = 0;
 }
@@ -2282,6 +2335,14 @@ extern "C" int ds4_gpu_dsv41_p29_register(const void *model_map, uint64_t model_
     if (v41_p29_find(model_map, offset, bytes, NULL, NULL)) return 1;
     const auto t0 = std::chrono::steady_clock::now();
     const uint64_t blocks = bytes / 34u; const unsigned char *host = (const unsigned char *)model_map + offset;
+    const int p25 = v41_p25_mode(); const uint32_t BB = p25 == 1 ? 25u : 29u, PB = p25 == 1 ? 6u : 7u, PAL = p25 == 1 ? 64u : 81u;
+    const unsigned char *file_host = host; std::vector<unsigned char> emu;
+    if (p25) {
+        emu.assign(host, host + bytes); v41_p25_q6(emu.data(), bytes); host = emu.data();
+        static int hash = -1; if (hash < 0) { const char *v = getenv("DS4_ROCM_V41_DENSE_P25_HASH"); hash = v && v[0] == '1'; }
+        if (hash) { uint64_t h = 1469598103934665603ull; for (uint64_t i = 0; i < bytes; i++) { h ^= emu[i]; h *= 1099511628211ull; }
+            fprintf(stderr, "ds4: q6 hash offset=%llu bytes=%llu fnv=%016llx\n", (unsigned long long)offset, (unsigned long long)bytes, (unsigned long long)h); }
+    }
     std::vector<int> sid(65536, -1); std::vector<uint16_t> scales; std::vector<unsigned char> used(1024u * 256u, 0);
     for (uint64_t i = 0; i < blocks; i++) {
         const unsigned char *b = host + i * 34u; const uint16_t s = (uint16_t)(b[0] | (b[1] << 8));
@@ -2289,32 +2350,33 @@ extern "C" int ds4_gpu_dsv41_p29_register(const void *model_map, uint64_t model_
         unsigned char *u = &used[(size_t)(s & 1023u) * 256u];
         for (int q = 0; q < 32; q++) u[b[2 + q]] = 1;
     }
-    std::vector<unsigned char> enc(1024u * 256u, 0); std::vector<int8_t> pal(256u * 81u, 0); std::vector<float> sc(256u, 0.0f); std::vector<uint16_t> scw(256u, 0);
+    std::vector<unsigned char> enc(1024u * 256u, 0); std::vector<int8_t> pal(256u * PAL, 0); std::vector<float> sc(256u, 0.0f); std::vector<uint16_t> scw(256u, 0);
     bool fits = scales.size() <= 256u;
     for (size_t i = 0; fits && i < scales.size(); i++) {
         const uint32_t m = scales[i] & 1023u; uint32_t n = 0;
-        for (uint32_t v = 0; v < 256u; v++) if (used[(size_t)m * 256u + v]) { if (n >= 81u) { fits = false; break; } enc[(size_t)m * 256u + v] = (unsigned char)n; pal[i * 81u + n] = (int8_t)v; n++; }
+        for (uint32_t v = 0; v < 256u; v++) if (used[(size_t)m * 256u + v]) { if (n >= PAL) { fits = false; break; } enc[(size_t)m * 256u + v] = (unsigned char)n; pal[i * PAL + n] = (int8_t)v; n++; }
         _Float16 h; memcpy(&h, &scales[i], 2); sc[i] = (float)h; scw[i] = scales[i];
     }
     if (!fits) { g_v41_p29_refused++; return 0; }
-    std::vector<unsigned char> packed(blocks * 29u, 0);
+    std::vector<unsigned char> packed(blocks * BB, 0);
     const unsigned threads = 8u; std::vector<std::thread> pool; std::vector<uint64_t> bad(threads, 0);
     for (unsigned t = 0; t < threads; t++) pool.emplace_back([&, t] {
         for (uint64_t i = blocks * t / threads, end = blocks * (t + 1u) / threads; i < end; i++) {
-            const unsigned char *b = host + i * 34u; unsigned char *o = &packed[i * 29u];
+            const unsigned char *b = host + i * 34u; unsigned char *o = &packed[i * BB];
             const uint16_t s = (uint16_t)(b[0] | (b[1] << 8)); const unsigned char *en = &enc[(size_t)(s & 1023u) * 256u];
             o[0] = (unsigned char)sid[s];
             for (uint32_t l = 0; l < 8u; l++) {
-                const uint32_t v = en[b[2 + l * 4]] | ((uint32_t)en[b[3 + l * 4]] << 7) | ((uint32_t)en[b[4 + l * 4]] << 14) | ((uint32_t)en[b[5 + l * 4]] << 21);
-                const uint32_t bit = 28u * l; unsigned char *p = o + 1u + (bit >> 3); uint32_t w; memcpy(&w, p, 4); w |= v << (bit & 7u); memcpy(p, &w, 4);
+                const uint32_t v = en[b[2 + l * 4]] | ((uint32_t)en[b[3 + l * 4]] << PB) | ((uint32_t)en[b[4 + l * 4]] << (2u * PB)) | ((uint32_t)en[b[5 + l * 4]] << (3u * PB));
+                if (BB == 25u) { unsigned char *p = o + 1u + 3u * l; p[0] = (unsigned char)v; p[1] = (unsigned char)(v >> 8); p[2] = (unsigned char)(v >> 16); }   /* three bytes only: never touch the next block */
+                else { const uint32_t bit = 28u * l; unsigned char *p = o + 1u + (bit >> 3); uint32_t w; memcpy(&w, p, 4); w |= v << (bit & 7u); memcpy(p, &w, 4); }
             }
             if (mode == 2) {   /* host round trip */
-                const int8_t *tb = &pal[(size_t)o[0] * 81u];
+                const int8_t *tb = &pal[(size_t)o[0] * PAL]; const uint32_t pm = (1u << PB) - 1u;
                 if (scw[o[0]] != s) bad[t]++;
                 for (uint32_t l = 0; l < 8u; l++) {
-                    const uint32_t bit = 28u * l; uint32_t w; memcpy(&w, o + 1u + (bit >> 3), 4); const uint32_t v = (w >> (bit & 7u)) & 0xfffffffu;
-                    if ((unsigned char)tb[v & 127u] != b[2 + l * 4] || (unsigned char)tb[(v >> 7) & 127u] != b[3 + l * 4] ||
-                        (unsigned char)tb[(v >> 14) & 127u] != b[4 + l * 4] || (unsigned char)tb[v >> 21] != b[5 + l * 4]) bad[t]++;
+                    const uint32_t bit = 4u * PB * l; uint32_t w = 0; memcpy(&w, o + 1u + (bit >> 3), BB == 25u ? 3 : 4); const uint32_t v = (w >> (bit & 7u)) & ((1u << (4u * PB)) - 1u);
+                    if ((unsigned char)tb[v & pm] != b[2 + l * 4] || (unsigned char)tb[(v >> PB) & pm] != b[3 + l * 4] ||
+                        (unsigned char)tb[(v >> (2u * PB)) & pm] != b[4 + l * 4] || (unsigned char)tb[v >> (3u * PB)] != b[5 + l * 4]) bad[t]++;
                 }
             }
         }
@@ -2329,7 +2391,8 @@ extern "C" int ds4_gpu_dsv41_p29_register(const void *model_map, uint64_t model_
         g_v41_p29_refused++; return 0;
     }
     /* The source pages were read through the mapping; hand them back. */
-    { const uintptr_t pg = 4096u, a = ((uintptr_t)host) & ~(pg - 1u), z = ((uintptr_t)host + bytes + pg - 1u) & ~(pg - 1u); (void)madvise((void *)a, z - a, MADV_DONTNEED); }
+    { const uintptr_t pg = 4096u, a = ((uintptr_t)file_host) & ~(pg - 1u), z = ((uintptr_t)file_host + bytes + pg - 1u) & ~(pg - 1u); (void)madvise((void *)a, z - a, MADV_DONTNEED); }
+    if (p25) { if (mode == 2) { g_v41_p25_keep.push_back(std::move(emu)); host = g_v41_p25_keep.back().data(); } else host = file_host; }   /* check mode compares the unpack with the re-rounded bytes */
     if (g_model_fd >= 0) (void)posix_fadvise(g_model_fd, (off_t)offset, (off_t)bytes, POSIX_FADV_DONTNEED);
     g_v41_p29_by_off[{(uintptr_t)model_map, offset}] = g_v41_p29_t.size();
     g_v41_p29_t.push_back({model_map, host, offset, bytes, (unsigned char *)dw, (int8_t *)dp, (float *)ds, (uint16_t *)dc, family, false});
@@ -2341,14 +2404,16 @@ extern "C" int ds4_gpu_dsv41_p29_register(const void *model_map, uint64_t model_
     g_v41_p29_pack_sec += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     return 1;
 }
+template <bool P25 = false>
 __global__ static void v41_p29_unpack_kernel(unsigned char *dst, const unsigned char *src, const uint16_t *scw, const int8_t *pal, uint64_t blocks) {
     const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x, blk = i >> 3u; const uint32_t l = (uint32_t)(i & 7u);
     if (blk >= blocks) return;
-    const unsigned char *p = src + blk * 29u; unsigned char *o = dst + blk * 34u; const uint32_t sid = p[0], bit = 28u * l;
+    const uint32_t BB = P25 ? 25u : 29u, PB = P25 ? 6u : 7u, PM = (1u << PB) - 1u;
+    const unsigned char *p = src + blk * BB; unsigned char *o = dst + blk * 34u; const uint32_t sid = p[0], bit = 4u * PB * l;
     const unsigned char *f = p + 1u + (bit >> 3u);
-    const uint32_t v = (((uint32_t)f[0] | ((uint32_t)f[1] << 8) | ((uint32_t)f[2] << 16) | ((uint32_t)f[3] << 24)) >> (bit & 7u)) & 0xfffffffu;
-    const int8_t *t = pal + sid * 81u; unsigned char *q = o + 2u + l * 4u;
-    q[0] = (unsigned char)t[v & 127u]; q[1] = (unsigned char)t[(v >> 7u) & 127u]; q[2] = (unsigned char)t[(v >> 14u) & 127u]; q[3] = (unsigned char)t[v >> 21u];
+    const uint32_t v = (((uint32_t)f[0] | ((uint32_t)f[1] << 8) | ((uint32_t)f[2] << 16) | (P25 ? 0u : ((uint32_t)f[3] << 24))) >> (bit & 7u)) & ((1u << (4u * PB)) - 1u);
+    const int8_t *t = pal + sid * (P25 ? 64u : 81u); unsigned char *q = o + 2u + l * 4u;
+    q[0] = (unsigned char)t[v & PM]; q[1] = (unsigned char)t[(v >> PB) & PM]; q[2] = (unsigned char)t[(v >> (2u * PB)) & PM]; q[3] = (unsigned char)t[v >> (3u * PB)];
     if (l == 0u) { const uint16_t s = scw[sid]; o[0] = (unsigned char)(s & 255u); o[1] = (unsigned char)(s >> 8u); }
 }
 /* Native-layout bytes of a packed tensor (or a row-aligned part of it) for the kernels that still read Q8_0 blocks:
@@ -2365,7 +2430,8 @@ static const char *v41_p29_native_view(const void *map, uint64_t offset, uint64_
     }
     if (g_v41_p29_slot_holds[f] != (long)idx) {
         const uint64_t blocks = t.bytes / 34u;
-        v41_p29_unpack_kernel<<<(unsigned)((blocks * 8u + 255u) / 256u), 256u>>>(g_v41_p29_slot[f], t.w, t.scw, t.pal, blocks);
+        if (v41_p25_mode() == 1) v41_p29_unpack_kernel<true><<<(unsigned)((blocks * 8u + 255u) / 256u), 256u>>>(g_v41_p29_slot[f], t.w, t.scw, t.pal, blocks);
+        else v41_p29_unpack_kernel<<<(unsigned)((blocks * 8u + 255u) / 256u), 256u>>>(g_v41_p29_slot[f], t.w, t.scw, t.pal, blocks);
         if (!cuda_ok(cudaGetLastError(), "V4.1 packed dense Q8 unpack")) return NULL;
         g_v41_p29_slot_holds[f] = (long)idx; g_v41_p29_unpacks++; g_v41_p29_unpack_bytes += t.bytes;
         if (v41_p29_mode() == 2 && !t.unpack_checked) {
@@ -2397,6 +2463,15 @@ static void v41_p29_compare(const char *what, const float *got, const float *ref
     }
 }
 struct v41_p29_dec { float q[4]; float sc; };
+__device__ static inline v41_p29_dec v41_p25_decode(const unsigned char *p, uint32_t l8, const int8_t *pal, const float *sc) {
+    const uint32_t sid = p[0]; uint32_t v; __builtin_memcpy(&v, p + 1u + 3u * l8, 4); v &= 0xffffffu;   /* reads one byte past the lane: packed buffers have 8 tail bytes */
+    const int8_t *t = pal + sid * 64u; v41_p29_dec d;
+    d.q[0] = (float)t[v & 63u]; d.q[1] = (float)t[(v >> 6u) & 63u]; d.q[2] = (float)t[(v >> 12u) & 63u]; d.q[3] = (float)t[v >> 18u];
+    d.sc = sc[sid]; return d;
+}
+/* Block decode by layout; the kernels below are otherwise identical for both. */
+#define V41_PK_DEC(P25, p, l8, pal, sc) ((P25) ? v41_p25_decode((p), (l8), (pal), (sc)) : v41_p29_decode((p), (l8), (pal), (sc)))
+#define V41_PK_BB(P25) ((P25) ? 25u : 29u)
 __device__ static inline v41_p29_dec v41_p29_decode(const unsigned char *p, uint32_t l8, const int8_t *pal, const float *sc) {
     const uint32_t bit = 28u * l8, sid = p[0]; const unsigned char *f = p + 1u + (bit >> 3u);
     const uint32_t v = (((uint32_t)f[0] | ((uint32_t)f[1] << 8) | ((uint32_t)f[2] << 16) | ((uint32_t)f[3] << 24)) >> (bit & 7u)) & 0xfffffffu;
@@ -2406,7 +2481,7 @@ __device__ static inline v41_p29_dec v41_p29_decode(const unsigned char *p, uint
 }
 /* Chain a*, then b, c, e: the order is spelled out so it does not depend on the compiler. */
 #define V41_P29_DOT(d, x, a, b, c, e) __builtin_fmaf((d).q[e], (x)[e], __builtin_fmaf((d).q[c], (x)[c], __builtin_fmaf((d).q[b], (x)[b], (d).q[a] * (x)[a])))
-template <bool ROUND = false>
+template <bool ROUND = false, bool P25 = false>
 __global__ static void v41_p29_blocks4_kernel(float *out, const unsigned char *weights, const float *input, const int8_t *pal, const float *sc,
         uint32_t width, uint32_t outputs, uint64_t row_bytes) {
     const uint32_t lane = threadIdx.x & 31u; const uint32_t token = blockIdx.y;
@@ -2414,15 +2489,16 @@ __global__ static void v41_p29_blocks4_kernel(float *out, const unsigned char *w
     if (row >= outputs) return;
     input += (uint64_t)token * width; out += (uint64_t)token * outputs;
     const uint32_t blocks = width / 32u, j = (lane & 7u) * 4u; float acc = 0.0f;
-#pragma unroll 4
+#pragma unroll (P25 ? 8 : 4)
     for (uint32_t b = lane / 8u; b < blocks; b += 4u) {
-        const v41_p29_dec d = v41_p29_decode(weights + row * row_bytes + (uint64_t)b * 29u, lane & 7u, pal, sc);
+        const v41_p29_dec d = V41_PK_DEC(P25, weights + row * row_bytes + (uint64_t)b * V41_PK_BB(P25), lane & 7u, pal, sc);
         const float *x = input + b * 32u + j;
         acc = __builtin_fmaf(V41_P29_DOT(d, x, 3, 1, 2, 0), d.sc, acc);
     }
     acc = warp_sum_f32(acc);
     if (lane == 0u) out[row] = ROUND ? v41_bf16(acc) : acc;
 }
+template <bool P25 = false>
 __global__ static void v41_p29_pair_kernel(float *out_a, float *out_b, const unsigned char *w_a, const unsigned char *w_b, const float *input,
         const int8_t *pal_a, const float *sc_a, const int8_t *pal_b, const float *sc_b, uint32_t width, uint32_t rows_a, uint32_t rows_b, uint64_t row_bytes) {
     const uint32_t lane = threadIdx.x & 31u, row_idx = blockIdx.x * 8u + (threadIdx.x >> 5u), total = rows_a + rows_b;
@@ -2430,25 +2506,26 @@ __global__ static void v41_p29_pair_kernel(float *out_a, float *out_b, const uns
     const bool second = row_idx >= rows_a; const uint64_t row = second ? (uint64_t)(row_idx - rows_a) : (uint64_t)row_idx;
     const unsigned char *w = second ? w_b : w_a; const int8_t *pal = second ? pal_b : pal_a; const float *sc = second ? sc_b : sc_a;
     const uint32_t blocks = width / 32u, j = (lane & 7u) * 4u; float acc = 0.0f;
-#pragma unroll 4
+#pragma unroll (P25 ? 8 : 4)
     for (uint32_t b = lane / 8u; b < blocks; b += 4u) {
-        const v41_p29_dec d = v41_p29_decode(w + row * row_bytes + (uint64_t)b * 29u, lane & 7u, pal, sc);
+        const v41_p29_dec d = V41_PK_DEC(P25, w + row * row_bytes + (uint64_t)b * V41_PK_BB(P25), lane & 7u, pal, sc);
         const float *x = input + b * 32u + j;
         acc = __builtin_fmaf(V41_P29_DOT(d, x, 3, 1, 2, 0), d.sc, acc);
     }
     acc = warp_sum_f32(acc);
     if (lane == 0u) (second ? out_b : out_a)[row] = acc;
 }
+template <bool P25 = false>
 __global__ static void v41_p29_pair_swiglu_bf16_kernel(float *gate_out, float *up_out, float *mid_out, const unsigned char *gw, const unsigned char *uw,
         const float *input, const int8_t *pal_g, const float *sc_g, const int8_t *pal_u, const float *sc_u,
         uint32_t width, uint32_t outputs, uint64_t row_bytes, float clamp) {
     const uint32_t lane = threadIdx.x & 31u; const uint32_t row = (uint64_t)blockIdx.x * 8u + (threadIdx.x >> 5u);
     if (row >= outputs) return;
     const uint32_t blocks = width / 32u, j = (lane & 7u) * 4u; float acc_g = 0.0f, acc_u = 0.0f;
-#pragma unroll 4
+#pragma unroll (P25 ? 8 : 4)
     for (uint32_t b = lane / 8u; b < blocks; b += 4u) {
-        const v41_p29_dec dg = v41_p29_decode(gw + row * row_bytes + (uint64_t)b * 29u, lane & 7u, pal_g, sc_g);
-        const v41_p29_dec du = v41_p29_decode(uw + row * row_bytes + (uint64_t)b * 29u, lane & 7u, pal_u, sc_u);
+        const v41_p29_dec dg = V41_PK_DEC(P25, gw + row * row_bytes + (uint64_t)b * V41_PK_BB(P25), lane & 7u, pal_g, sc_g);
+        const v41_p29_dec du = V41_PK_DEC(P25, uw + row * row_bytes + (uint64_t)b * V41_PK_BB(P25), lane & 7u, pal_u, sc_u);
         const float *x = input + b * 32u + j;
         acc_g = __builtin_fmaf(V41_P29_DOT(dg, x, 3, 1, 2, 0), dg.sc, acc_g);
         acc_u = __builtin_fmaf(V41_P29_DOT(du, x, 3, 1, 2, 0), du.sc, acc_u);
@@ -2461,7 +2538,7 @@ __global__ static void v41_p29_pair_swiglu_bf16_kernel(float *gate_out, float *u
         mid_out[row] = v41_bf16(s * u * 1.0f);
     }
 }
-template <bool ROUND = false>
+template <bool ROUND = false, bool P25 = false>
 __global__ static void v41_p29_grouped_kernel(float *out, const unsigned char *w, const float *x, const int8_t *pal, const float *sc, int K, int M, int G) {
     int lane = threadIdx.x & 31, row = blockIdx.x * 8 + threadIdx.x / 32;
     if (row >= M * G) return;
@@ -2469,9 +2546,9 @@ __global__ static void v41_p29_grouped_kernel(float *out, const unsigned char *w
     const float *in = x + ((size_t)token * G + row / M) * K;
     out += (size_t)token * M * G;
     float acc = 0;
-#pragma unroll 4
+#pragma unroll (P25 ? 8 : 4)
     for (int b = lane / 8; b < K / 32; b += 4) {
-        const v41_p29_dec d = v41_p29_decode(w + ((size_t)row * (K / 32) + b) * 29, lane & 7, pal, sc);
+        const v41_p29_dec d = V41_PK_DEC(P25, w + ((size_t)row * (K / 32) + b) * V41_PK_BB(P25), lane & 7, pal, sc);
         const float *xx = in + b * 32 + (lane & 7) * 4;
         acc = __builtin_fmaf(V41_P29_DOT(d, xx, 3, 1, 2, 0), d.sc, acc);
     }
@@ -2484,7 +2561,7 @@ static constexpr uint32_t v41_p29_tiny_mask(uint32_t rows) {
            rows == 8u ? 0x88u : rows == 9u ? 0x108u : rows == 10u ? 0x210u : rows == 11u ? 0x508u : rows == 12u ? 0x908u : rows == 13u ? 0x1108u :
            rows == 14u ? 0x2108u : rows == 15u ? 0x4210u : 0xa108u;
 }
-template <uint32_t ROWS, uint32_t GROUPS, uint32_t UNROLL>
+template <uint32_t ROWS, uint32_t GROUPS, uint32_t UNROLL, bool P25 = false>
 __global__ __launch_bounds__(32) static void v41_p29_tiny_rows_kernel(float *out, const unsigned char *weights, const float *input,
         const int8_t *pal, const float *sc, uint32_t width, uint32_t rows_per_group, uint64_t row_bytes) {
     const uint32_t lane = threadIdx.x & 31u, row = blockIdx.x, group = row / rows_per_group, outputs = rows_per_group * GROUPS;
@@ -2492,7 +2569,7 @@ __global__ __launch_bounds__(32) static void v41_p29_tiny_rows_kernel(float *out
     float acc[ROWS] = {};
 #pragma unroll UNROLL
     for (uint32_t b = lane / 8u; b < blocks; b += 4u) {
-        const v41_p29_dec d = v41_p29_decode(weights + (uint64_t)row * row_bytes + (uint64_t)b * 29u, lane & 7u, pal, sc);
+        const v41_p29_dec d = V41_PK_DEC(P25, weights + (uint64_t)row * row_bytes + (uint64_t)b * V41_PK_BB(P25), lane & 7u, pal, sc);
         if (ROWS >= 9u) {   /* wide batches: all activation loads first */
             float xs[ROWS][4];
 #pragma unroll
@@ -2519,8 +2596,9 @@ __global__ __launch_bounds__(32) static void v41_p29_tiny_rows_kernel(float *out
 }
 template <uint32_t GROUPS>
 static int v41_p29_tiny_rows_launch(float *out, const v41_p29_entry *e, const float *input, uint32_t width, uint32_t rows_per_group, uint32_t rows) {
-    const uint32_t outputs = rows_per_group * GROUPS; const uint64_t rb = (uint64_t)(width / 32u) * 29u;
-#define V41_P29_TINY(R, U) case R: v41_p29_tiny_rows_kernel<R, GROUPS, U><<<outputs, 32u>>>(out, e->w, input, e->pal, e->sc, width, rows_per_group, rb); break;
+    const uint32_t outputs = rows_per_group * GROUPS; const uint64_t rb = (uint64_t)(width / 32u) * v41_pk_bb(); const bool p25 = v41_p25_mode() == 1;
+#define V41_P29_TINY(R, U) case R: if (p25) v41_p29_tiny_rows_kernel<R, GROUPS, U, true><<<outputs, 32u>>>(out, e->w, input, e->pal, e->sc, width, rows_per_group, rb); \
+                                   else v41_p29_tiny_rows_kernel<R, GROUPS, U><<<outputs, 32u>>>(out, e->w, input, e->pal, e->sc, width, rows_per_group, rb); break;
     switch (rows) {
         V41_P29_TINY(2u, 4u) V41_P29_TINY(3u, 4u) V41_P29_TINY(4u, 4u) V41_P29_TINY(5u, 2u) V41_P29_TINY(6u, 2u) V41_P29_TINY(7u, 2u) V41_P29_TINY(8u, 2u)
         V41_P29_TINY(9u, 2u) V41_P29_TINY(10u, 2u) V41_P29_TINY(11u, 2u) V41_P29_TINY(12u, 1u) V41_P29_TINY(13u, 1u) V41_P29_TINY(14u, 1u) V41_P29_TINY(15u, 1u) V41_P29_TINY(16u, 1u)
@@ -2610,7 +2688,10 @@ extern "C" int ds4_gpu_dsv41_q8_projection_pair_rows(
     const uint32_t total = outputs_a + outputs_b;
     const v41_p29_entry *pa = packed ? &p29a : NULL, *pb = packed ? &p29b : NULL;
     if (pa && pb) {
-        v41_p29_pair_kernel<<<(total + 7u) / 8u, 256u>>>(
+        if (v41_p25_mode() == 1) v41_p29_pair_kernel<true><<<(total + 7u) / 8u, 256u>>>(
+            (float *)out_a->ptr, (float *)out_b->ptr, pa->w, pb->w, (const float *)in->ptr,
+            pa->pal, pa->sc, pb->pal, pb->sc, width, outputs_a, outputs_b, (uint64_t)(width / 32u) * 25u);
+        else v41_p29_pair_kernel<<<(total + 7u) / 8u, 256u>>>(
             (float *)out_a->ptr, (float *)out_b->ptr, pa->w, pb->w, (const float *)in->ptr,
             pa->pal, pa->sc, pb->pal, pb->sc, width, outputs_a, outputs_b, (uint64_t)(width / 32u) * 29u);
         if (p29 == 2) {
@@ -2926,8 +3007,10 @@ extern "C" int ds4_gpu_dsv41_q8_projection_rows(ds4_gpu_tensor *out, const void 
         const v41_p29_entry *pe = p29_packed ? &p29v : NULL;
         const bool rnd = decode_round && g_q8_round_request != 0;
         if (pe) {
-            const uint64_t prb = (uint64_t)(width / 32u) * 29u, nrb = (uint64_t)(width / 32u) * 34u;
-            if (rnd) v41_p29_blocks4_kernel<true><<<(outputs + 7u) / 8u, 256u>>>((float *)out->ptr, pe->w, (const float *)in->ptr, pe->pal, pe->sc, width, outputs, prb);
+            const uint64_t prb = (uint64_t)(width / 32u) * v41_pk_bb(), nrb = (uint64_t)(width / 32u) * 34u; const bool p25 = v41_p25_mode() == 1;
+            if (rnd && p25) v41_p29_blocks4_kernel<true, true><<<(outputs + 7u) / 8u, 256u>>>((float *)out->ptr, pe->w, (const float *)in->ptr, pe->pal, pe->sc, width, outputs, prb);
+            else if (p25) v41_p29_blocks4_kernel<false, true><<<(outputs + 7u) / 8u, 256u>>>((float *)out->ptr, pe->w, (const float *)in->ptr, pe->pal, pe->sc, width, outputs, prb);
+            else if (rnd) v41_p29_blocks4_kernel<true><<<(outputs + 7u) / 8u, 256u>>>((float *)out->ptr, pe->w, (const float *)in->ptr, pe->pal, pe->sc, width, outputs, prb);
             else v41_p29_blocks4_kernel<<<(outputs + 7u) / 8u, 256u>>>((float *)out->ptr, pe->w, (const float *)in->ptr, pe->pal, pe->sc, width, outputs, prb);
             if (p29 == 2) {
                 float *sb = v41_p29_scratch(outputs);
@@ -3043,7 +3126,10 @@ extern "C" int ds4_gpu_dsv41_shared_gate_up_swiglu_bf16_rows(
     if (need_native && (!gw || !uw)) return 0;
     const v41_p29_entry *pg = packed ? &p29g : NULL, *pu = packed ? &p29u : NULL;
     if (pg && pu) {
-        v41_p29_pair_swiglu_bf16_kernel<<<(outputs + 7u) / 8u, 256u>>>(
+        if (v41_p25_mode() == 1) v41_p29_pair_swiglu_bf16_kernel<true><<<(outputs + 7u) / 8u, 256u>>>(
+            (float *)gate->ptr, (float *)up->ptr, (float *)mid->ptr, pg->w, pu->w, (const float *)in->ptr,
+            pg->pal, pg->sc, pu->pal, pu->sc, width, outputs, (uint64_t)(width / 32u) * 25u, clamp);
+        else v41_p29_pair_swiglu_bf16_kernel<<<(outputs + 7u) / 8u, 256u>>>(
             (float *)gate->ptr, (float *)up->ptr, (float *)mid->ptr, pg->w, pu->w, (const float *)in->ptr,
             pg->pal, pg->sc, pu->pal, pu->sc, width, outputs, (uint64_t)(width / 32u) * 29u, clamp);
         if (p29 == 2) {
@@ -3258,7 +3344,10 @@ extern "C" int ds4_gpu_dsv41_attention_output_batch(ds4_gpu_tensor *out, ds4_gpu
         const int p29 = v41_p29_mode();
         const v41_p29_entry *pe = p29_packed ? &p29a : NULL;
         if (pe) {
-            if (fuse) v41_p29_grouped_kernel<true><<<1024u, 256u>>>((float *)low->ptr, pe->w, (const float *)heads->ptr, pe->pal, pe->sc, 4096, 1024, 8);
+            const bool p25 = v41_p25_mode() == 1;
+            if (fuse && p25) v41_p29_grouped_kernel<true, true><<<1024u, 256u>>>((float *)low->ptr, pe->w, (const float *)heads->ptr, pe->pal, pe->sc, 4096, 1024, 8);
+            else if (p25) v41_p29_grouped_kernel<false, true><<<1024u, 256u>>>((float *)low->ptr, pe->w, (const float *)heads->ptr, pe->pal, pe->sc, 4096, 1024, 8);
+            else if (fuse) v41_p29_grouped_kernel<true><<<1024u, 256u>>>((float *)low->ptr, pe->w, (const float *)heads->ptr, pe->pal, pe->sc, 4096, 1024, 8);
             else v41_p29_grouped_kernel<<<1024u, 256u>>>((float *)low->ptr, pe->w, (const float *)heads->ptr, pe->pal, pe->sc, 4096, 1024, 8);
             if (p29 == 2) {
                 float *sb = v41_p29_scratch(8192u);
@@ -3310,7 +3399,8 @@ extern "C" int ds4_gpu_dsv41_attention_output_batch(ds4_gpu_tensor *out, ds4_gpu
     const int p29 = v41_p29_mode();
     const v41_p29_entry *pe = p29_packed ? &p29b : NULL;
     if (pe) {
-        v41_p29_blocks4_kernel<<<640u, 256u>>>((float *)out->ptr, pe->w, (const float *)low->ptr, pe->pal, pe->sc, 8192u, 5120u, UINT64_C(256) * 29u);
+        if (v41_p25_mode() == 1) v41_p29_blocks4_kernel<false, true><<<640u, 256u>>>((float *)out->ptr, pe->w, (const float *)low->ptr, pe->pal, pe->sc, 8192u, 5120u, UINT64_C(256) * 25u);
+        else v41_p29_blocks4_kernel<<<640u, 256u>>>((float *)out->ptr, pe->w, (const float *)low->ptr, pe->pal, pe->sc, 8192u, 5120u, UINT64_C(256) * 29u);
         if (p29 == 2) {
             float *sb = v41_p29_scratch(5120u);
             if (!sb) return 0;
