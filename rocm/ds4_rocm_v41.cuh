@@ -2252,41 +2252,55 @@ static inline uint32_t v41_pk_bb(void) { return v41_p25_mode() == 1 ? 25u : 29u;
 static std::vector<std::vector<unsigned char>> g_v41_p25_keep;   /* re-rounded native bytes, kept only for the per-call check */
 /* q6 re-rounding of Q8_0 blocks in place; same algorithm as the quality runs (mode q6 of DS4_V41_DENSE_REQUANT_BITS). */
 static void v41_p25_q6(unsigned char *buf, uint64_t bytes) {
-    const int K = 64; const uint64_t blocks = bytes / 34u; std::vector<int> cls(1024, -1); std::vector<std::vector<double>> hist;
-    for (uint64_t b = 0; b < blocks; b++) {
-        const unsigned char *blk = buf + b * 34u; uint16_t sb; memcpy(&sb, blk, 2); _Float16 h; memcpy(&h, blk, 2);
-        const double w = (double)(float)h * (double)(float)h; int &c = cls[sb & 1023];
-        if (c < 0) { c = (int)hist.size(); hist.emplace_back(256, 0.0); }
-        double *hh = hist[(size_t)c].data(); for (int i = 0; i < 32; i++) hh[blk[2 + i] ^ 0x80] += w > 0 ? w : 1e-300;
-    }
-    std::vector<std::vector<int>> lut(hist.size(), std::vector<int>(256));
-    for (size_t c = 0; c < hist.size(); c++) {
-        std::vector<int> x; for (int v = 0; v < 256; v++) if (hist[c][v] > 0) x.push_back(v);
-        const int n = (int)x.size(); std::vector<double> cen;
-        if (n <= K) { for (int v : x) cen.push_back(v); }
-        else {
-            std::vector<double> H(n + 1, 0), HX(n + 1, 0), HXX(n + 1, 0);
-            for (int i = 0; i < n; i++) { const double p = hist[c][x[i]]; H[i + 1] = H[i] + p; HX[i + 1] = HX[i] + p * x[i]; HXX[i + 1] = HXX[i] + p * x[i] * x[i]; }
-            auto center = [&](int i, int j) { return rint((HX[j] - HX[i]) / (H[j] - H[i])); };
-            auto cost = [&](int i, int j) { const double ce = center(i, j), d = H[j] - H[i], nu = HX[j] - HX[i]; return (HXX[j] - HXX[i]) - 2 * ce * nu + ce * ce * d; };
-            std::vector<double> dp(n + 1, 1e300), nd(n + 1); dp[0] = 0; std::vector<std::vector<int>> back(K, std::vector<int>(n + 1, 0));
-            for (int k = 0; k < K; k++) {
-                std::fill(nd.begin(), nd.end(), 1e300);
-                for (int j = 1; j <= n; j++) for (int i = 0; i < j; i++) if (dp[i] < 1e299) { const double v = dp[i] + cost(i, j); if (v < nd[j]) { nd[j] = v; back[k][j] = i; } }
-                dp = nd;
-            }
-            for (int k = K - 1, j = n; k >= 0; k--) { const int i = back[k][j]; cen.push_back(center(i, j)); j = i; }
-            std::sort(cen.begin(), cen.end());
+    /* Threaded without changing any result: classes are numbered in order of first appearance by a sequential pass over
+     * the block headers; each thread then owns the classes c % T == t and adds their blocks in file order, so every
+     * histogram sum has the same order as a single-threaded pass. */
+    const int K = 64; const unsigned T = 8u; const uint64_t blocks = bytes / 34u; std::vector<int> cls(1024, -1); int ncls = 0;
+    for (uint64_t b = 0; b < blocks; b++) { uint16_t sb; memcpy(&sb, buf + b * 34u, 2); int &c = cls[sb & 1023]; if (c < 0) c = ncls++; }
+    std::vector<std::vector<double>> hist((size_t)ncls, std::vector<double>(256, 0.0));
+    std::vector<std::vector<int>> lut((size_t)ncls, std::vector<int>(256));
+    std::vector<std::thread> pool;
+    for (unsigned t = 0; t < T; t++) pool.emplace_back([&, t] {
+        for (uint64_t b = 0; b < blocks; b++) {
+            const unsigned char *blk = buf + b * 34u; uint16_t sb; memcpy(&sb, blk, 2); const int c = cls[sb & 1023];
+            if ((unsigned)c % T != t) continue;
+            _Float16 h; memcpy(&h, blk, 2); const double w = (double)(float)h * (double)(float)h;
+            double *hh = hist[(size_t)c].data(); for (int i = 0; i < 32; i++) hh[blk[2 + i] ^ 0x80] += w > 0 ? w : 1e-300;
         }
-        for (int v = 0; v < 256; v++) { double best = 1e300; int bc = v; for (double ce : cen) { const double d = (v - ce) * (v - ce); if (d < best) { best = d; bc = (int)ce; } } lut[c][v] = bc; }
-    }
-    double ch = 0, tot = 0;
-    for (uint64_t b = 0; b < blocks; b++) {
-        unsigned char *blk = buf + b * 34u; uint16_t sb; memcpy(&sb, blk, 2); _Float16 h; memcpy(&h, blk, 2);
-        const double d = (double)(float)h; const std::vector<int> &L = lut[(size_t)cls[sb & 1023]];
-        for (int i = 0; i < 32; i++) { const int o = blk[2 + i] ^ 0x80, nv = L[o]; const double e = (nv - o) * d, ov = (o - 128) * d; ch += e * e; tot += ov * ov; blk[2 + i] = (unsigned char)(nv ^ 0x80); }
-    }
-    g_v41_p25_sq_change += ch; g_v41_p25_sq_total += tot;
+        for (size_t c = t; c < hist.size(); c += T) {
+            std::vector<int> x; for (int v = 0; v < 256; v++) if (hist[c][v] > 0) x.push_back(v);
+            const int n = (int)x.size(); std::vector<double> cen;
+            if (n <= K) { for (int v : x) cen.push_back(v); }
+            else {
+                std::vector<double> H(n + 1, 0), HX(n + 1, 0), HXX(n + 1, 0);
+                for (int i = 0; i < n; i++) { const double p = hist[c][x[i]]; H[i + 1] = H[i] + p; HX[i + 1] = HX[i] + p * x[i]; HXX[i + 1] = HXX[i] + p * x[i] * x[i]; }
+                auto center = [&](int i, int j) { return rint((HX[j] - HX[i]) / (H[j] - H[i])); };
+                auto cost = [&](int i, int j) { const double ce = center(i, j), d = H[j] - H[i], nu = HX[j] - HX[i]; return (HXX[j] - HXX[i]) - 2 * ce * nu + ce * ce * d; };
+                std::vector<double> dp(n + 1, 1e300), nd(n + 1); dp[0] = 0; std::vector<std::vector<int>> back(K, std::vector<int>(n + 1, 0));
+                for (int k = 0; k < K; k++) {
+                    std::fill(nd.begin(), nd.end(), 1e300);
+                    for (int j = 1; j <= n; j++) for (int i = 0; i < j; i++) if (dp[i] < 1e299) { const double v = dp[i] + cost(i, j); if (v < nd[j]) { nd[j] = v; back[k][j] = i; } }
+                    dp = nd;
+                }
+                for (int k = K - 1, j = n; k >= 0; k--) { const int i = back[k][j]; cen.push_back(center(i, j)); j = i; }
+                std::sort(cen.begin(), cen.end());
+            }
+            for (int v = 0; v < 256; v++) { double best = 1e300; int bc = v; for (double ce : cen) { const double d = (v - ce) * (v - ce); if (d < best) { best = d; bc = (int)ce; } } lut[c][v] = bc; }
+        }
+    });
+    for (auto &th : pool) th.join();
+    pool.clear(); std::vector<double> chs(T, 0.0), tots(T, 0.0);
+    for (unsigned t = 0; t < T; t++) pool.emplace_back([&, t] {
+        double ch = 0, tot = 0;
+        for (uint64_t b = blocks * t / T, end = blocks * (t + 1u) / T; b < end; b++) {
+            unsigned char *blk = buf + b * 34u; uint16_t sb; memcpy(&sb, blk, 2); _Float16 h; memcpy(&h, blk, 2);
+            const double d = (double)(float)h; const std::vector<int> &L = lut[(size_t)cls[sb & 1023]];
+            for (int i = 0; i < 32; i++) { const int o = blk[2 + i] ^ 0x80, nv = L[o]; const double e = (nv - o) * d, ov = (o - 128) * d; ch += e * e; tot += ov * ov; blk[2 + i] = (unsigned char)(nv ^ 0x80); }
+        }
+        chs[t] = ch; tots[t] = tot;
+    });
+    for (auto &th : pool) th.join();
+    for (unsigned t = 0; t < T; t++) { g_v41_p25_sq_change += chs[t]; g_v41_p25_sq_total += tots[t]; }
 }
 static int v41_p29_mode(void) {
     static int m = -1;
