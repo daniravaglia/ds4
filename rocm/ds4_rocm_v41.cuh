@@ -2230,7 +2230,7 @@ static int g_v41_p29_registered;   /* registration was attempted for the current
 static double g_v41_p25_sq_change, g_v41_p25_sq_total;
 static void v41_p29_report(void) {
     if (g_v41_p29_t.empty() && !g_v41_p29_refused) return;
-    if (g_v41_p25_sq_total > 0) fprintf(stderr, "ds4: V4.1 packed dense Q8: EXPERIMENT q6 re-rounding, relative RMS weight change %.4f %%\n", 100.0 * sqrt(g_v41_p25_sq_change / g_v41_p25_sq_total));
+    if (g_v41_p25_sq_total > 0) fprintf(stderr, "ds4: V4.1 packed dense Q8: q6 re-rounding, relative RMS weight change %.4f %%\n", 100.0 * sqrt(g_v41_p25_sq_change / g_v41_p25_sq_total));
     uint64_t slots = 0; for (int f = 0; f < 8; f++) if (g_v41_p29_slot[f]) slots += g_v41_p29_slot_cap[f];
     fprintf(stderr, "ds4: V4.1 packed dense Q8: %zu tensors, %.2f GiB packed for %.2f GiB native (%.1f s to pack), %llu refused, unpack scratch %.0f MiB, "
             "%llu unpacks (%.2f GiB), checks %llu, mismatching %llu\n",
